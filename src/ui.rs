@@ -2,7 +2,7 @@ use crate::audio::{AudioDevice, AudioManager, AudioStream};
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, Box, Button, Label, Orientation, Scale, Separator};
 use gtk4 as gtk;
-use gtk4_layer_shell::{Layer, LayerShell};
+use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -241,21 +241,94 @@ pub fn setup_layer_shell(window: &ApplicationWindow) {
     window.init_layer_shell();
     window.set_layer(Layer::Overlay);
     window.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::OnDemand);
-    window.set_anchor(gtk4_layer_shell::Edge::Top, true);
-    window.set_anchor(gtk4_layer_shell::Edge::Right, true);
-    window.set_margin(gtk4_layer_shell::Edge::Top, 10);
-    window.set_margin(gtk4_layer_shell::Edge::Right, 10);
+    window.set_anchor(Edge::Top, true);
+    window.set_anchor(Edge::Right, true);
+    window.set_margin(Edge::Top, 6);
+    window.set_margin(Edge::Right, 10);
+}
+
+#[derive(Clone, Copy)]
+pub struct ModuleAnchor {
+    cursor_x: i32,
+    cursor_y: i32,
+    icon_offset: i32,
+}
+
+impl ModuleAnchor {
+    pub fn parse(args: &[std::ffi::OsString]) -> Option<Self> {
+        let [percent, width, inset, cursor] = args else { return None };
+        let percent: i32 = percent.to_str()?.parse().ok()?;
+        let width: i32 = width.to_str()?.parse().ok()?;
+        let inset: i32 = inset.to_str()?.parse().ok()?;
+        if !(0..=100).contains(&percent) || !(1..=1000).contains(&width) || !(0..width).contains(&inset) {
+            return None;
+        }
+        let (x, y) = cursor.to_str()?.split_once(',')?;
+        Some(Self {
+            cursor_x: x.trim().parse().ok()?,
+            cursor_y: y.trim().parse().ok()?,
+            icon_offset: inset - (percent * width + 50) / 100,
+        })
+    }
+
+    pub fn apply(self, window: &ApplicationWindow, backdrop: &ApplicationWindow) {
+        let monitors = gtk::prelude::WidgetExt::display(window).monitors();
+        for i in 0..monitors.n_items() {
+            let Some(monitor) = monitors.item(i).and_downcast::<gtk::gdk::Monitor>() else {
+                continue;
+            };
+            let area = monitor.geometry();
+            let local_x = self.cursor_x.saturating_sub(area.x());
+            let local_y = self.cursor_y.saturating_sub(area.y());
+            if !(0..area.width()).contains(&local_x) || !(0..area.height()).contains(&local_y) {
+                continue;
+            }
+
+            let width = window.child().map_or(0, |child| {
+                child.measure(Orientation::Horizontal, -1).1
+            });
+            let left = (local_x + self.icon_offset).clamp(0, (area.width() - width - 8).max(0));
+            window.set_monitor(&monitor);
+            backdrop.set_monitor(&monitor);
+            window.set_anchor(Edge::Right, false);
+            window.set_anchor(Edge::Left, true);
+            window.set_margin(Edge::Left, left);
+            break;
+        }
+    }
 }
 
 pub fn apply_css(window: &ApplicationWindow) {
+    let display = gtk::prelude::WidgetExt::display(window);
     let provider = gtk::CssProvider::new();
     provider.load_from_data(&build_css());
 
     gtk::style_context_add_provider_for_display(
-        &gtk::prelude::WidgetExt::display(window),
+        &display,
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+
+    let path = glib::user_config_dir().join("waybar-audio-control/style.css");
+    if path.is_file() {
+        let user_provider = gtk::CssProvider::new();
+        user_provider.connect_parsing_error({
+            let path = path.clone();
+            move |_, section, error| {
+                eprintln!(
+                    "{}:{}: {error}",
+                    path.display(),
+                    section.start_location().lines() + 1
+                );
+            }
+        });
+        user_provider.load_from_path(path);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &user_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+    }
 }
 
 pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> ApplicationWindow {
@@ -264,6 +337,7 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
         .decorated(false)
         .resizable(false)
         .build();
+    window.add_css_class("audio-control-popup");
 
     setup_layer_shell(&window);
     apply_css(&window);
@@ -335,8 +409,18 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
         .label("Settings")
         .css_classes(vec!["settings-button".to_string()])
         .build();
-    settings_button.connect_clicked(|_| {
-        let _ = std::process::Command::new("omarchy-launch-audio").spawn();
+    settings_button.connect_clicked({
+        let window = window.downgrade();
+        move |_| {
+            match std::process::Command::new("pavucontrol").spawn() {
+                Ok(_) => {
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
+                }
+                Err(err) => eprintln!("Could not open pavucontrol: {err}"),
+            }
+        }
     });
     main_box.append(&settings_button);
 
@@ -371,7 +455,6 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
         glib::ControlFlow::Continue
     });
 
-    window.present();
     window
 }
 
