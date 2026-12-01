@@ -29,7 +29,15 @@ Displays a popup in the top-right corner of the screen with per-application volu
 cargo build --release
 ```
 
-The binary will be at `target/release/audio-control`.
+The binary will be at `target/release/audio-control`. Install `pavucontrol` on your `PATH` if you want to open it from the popup.
+
+### Nix
+
+From the checkout, run `nix build` to build `./result/bin/audio-control`, or `nix profile install .` to install it on your profile's `PATH`. The Nix package includes `pavucontrol`.
+
+### Custom styling
+
+Add GTK CSS overrides in `$XDG_CONFIG_HOME/waybar-audio-control/style.css` (default: `~/.config/waybar-audio-control/style.css`).
 
 ## Waybar Integration
 
