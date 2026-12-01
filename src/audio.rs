@@ -10,6 +10,7 @@ use std::rc::Rc;
 #[derive(Clone, Debug)]
 pub struct AudioStream {
     pub index: u32,
+    pub sink_index: u32,
     pub name: String,
     pub volume: u32,
     pub app_name: String,
@@ -99,6 +100,7 @@ impl AudioManager {
 
                 result_vec.push(AudioStream {
                     index: info.index,
+                    sink_index: info.sink,
                     name: info
                         .name
                         .as_ref()
@@ -273,6 +275,28 @@ impl AudioManager {
         introspector.set_sink_input_volume(index, &cvol, None);
 
         self.iterate_until_complete();
+    }
+
+    pub fn move_sink_inputs(&self, indices: &[u32], sink_index: u32) {
+        let context = self.context.borrow();
+        if context.get_state() != libpulse_binding::context::State::Ready {
+            eprintln!("Cannot move playback streams: PulseAudio is not connected");
+            return;
+        }
+        let mut introspector = context.introspect();
+        for &index in indices {
+            introspector.move_sink_input_by_index(
+                index,
+                sink_index,
+                Some(Box::new(move |success| {
+                    if !success {
+                        eprintln!("Could not move playback stream {index} to output {sink_index}");
+                    }
+                })),
+            );
+        }
+        drop(context);
+        self.flush();
     }
 
     pub fn set_default_sink(&self, name: &str) {

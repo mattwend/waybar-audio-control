@@ -1,9 +1,14 @@
 use crate::audio::{AudioDevice, AudioManager, AudioStream};
+use glib::variant::ToVariant;
 use gtk::prelude::*;
-use gtk::{Application, ApplicationWindow, Box, Button, Label, Orientation, Scale, Separator};
+use gtk::{
+    gio, Application, ApplicationWindow, Box, Button, Label, MenuButton, Orientation, Scale,
+    Separator,
+};
 use gtk4 as gtk;
-use gtk4_layer_shell::{Layer, LayerShell};
+use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -241,21 +246,94 @@ pub fn setup_layer_shell(window: &ApplicationWindow) {
     window.init_layer_shell();
     window.set_layer(Layer::Overlay);
     window.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::OnDemand);
-    window.set_anchor(gtk4_layer_shell::Edge::Top, true);
-    window.set_anchor(gtk4_layer_shell::Edge::Right, true);
-    window.set_margin(gtk4_layer_shell::Edge::Top, 10);
-    window.set_margin(gtk4_layer_shell::Edge::Right, 10);
+    window.set_anchor(Edge::Top, true);
+    window.set_anchor(Edge::Right, true);
+    window.set_margin(Edge::Top, 6);
+    window.set_margin(Edge::Right, 10);
+}
+
+#[derive(Clone, Copy)]
+pub struct ModuleAnchor {
+    cursor_x: i32,
+    cursor_y: i32,
+    icon_offset: i32,
+}
+
+impl ModuleAnchor {
+    pub fn parse(args: &[std::ffi::OsString]) -> Option<Self> {
+        let [percent, width, inset, cursor] = args else { return None };
+        let percent: i32 = percent.to_str()?.parse().ok()?;
+        let width: i32 = width.to_str()?.parse().ok()?;
+        let inset: i32 = inset.to_str()?.parse().ok()?;
+        if !(0..=100).contains(&percent) || !(1..=1000).contains(&width) || !(0..width).contains(&inset) {
+            return None;
+        }
+        let (x, y) = cursor.to_str()?.split_once(',')?;
+        Some(Self {
+            cursor_x: x.trim().parse().ok()?,
+            cursor_y: y.trim().parse().ok()?,
+            icon_offset: inset - (percent * width + 50) / 100,
+        })
+    }
+
+    pub fn apply(self, window: &ApplicationWindow, backdrop: &ApplicationWindow) {
+        let monitors = gtk::prelude::WidgetExt::display(window).monitors();
+        for i in 0..monitors.n_items() {
+            let Some(monitor) = monitors.item(i).and_downcast::<gtk::gdk::Monitor>() else {
+                continue;
+            };
+            let area = monitor.geometry();
+            let local_x = self.cursor_x.saturating_sub(area.x());
+            let local_y = self.cursor_y.saturating_sub(area.y());
+            if !(0..area.width()).contains(&local_x) || !(0..area.height()).contains(&local_y) {
+                continue;
+            }
+
+            let width = window.child().map_or(0, |child| {
+                child.measure(Orientation::Horizontal, -1).1
+            });
+            let left = (local_x + self.icon_offset).clamp(0, (area.width() - width - 8).max(0));
+            window.set_monitor(&monitor);
+            backdrop.set_monitor(&monitor);
+            window.set_anchor(Edge::Right, false);
+            window.set_anchor(Edge::Left, true);
+            window.set_margin(Edge::Left, left);
+            break;
+        }
+    }
 }
 
 pub fn apply_css(window: &ApplicationWindow) {
+    let display = gtk::prelude::WidgetExt::display(window);
     let provider = gtk::CssProvider::new();
     provider.load_from_data(&build_css());
 
     gtk::style_context_add_provider_for_display(
-        &gtk::prelude::WidgetExt::display(window),
+        &display,
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+
+    let path = glib::user_config_dir().join("waybar-audio-control/style.css");
+    if path.is_file() {
+        let user_provider = gtk::CssProvider::new();
+        user_provider.connect_parsing_error({
+            let path = path.clone();
+            move |_, section, error| {
+                eprintln!(
+                    "{}:{}: {error}",
+                    path.display(),
+                    section.start_location().lines() + 1
+                );
+            }
+        });
+        user_provider.load_from_path(path);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &user_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+    }
 }
 
 pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> ApplicationWindow {
@@ -264,6 +342,7 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
         .decorated(false)
         .resizable(false)
         .build();
+    window.add_css_class("audio-control-popup");
 
     setup_layer_shell(&window);
     apply_css(&window);
@@ -335,15 +414,25 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
         .label("Settings")
         .css_classes(vec!["settings-button".to_string()])
         .build();
-    settings_button.connect_clicked(|_| {
-        let _ = std::process::Command::new("omarchy-launch-audio").spawn();
+    settings_button.connect_clicked({
+        let window = window.downgrade();
+        move |_| {
+            match std::process::Command::new("pavucontrol").spawn() {
+                Ok(_) => {
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
+                }
+                Err(err) => eprintln!("Could not open pavucontrol: {err}"),
+            }
+        }
     });
     main_box.append(&settings_button);
 
     window.set_child(Some(&main_box));
 
     let audio_clone = audio.clone();
-    let streams_box_clone = streams_box.clone();
+    let mut stream_list = StreamList::new(streams_box);
     let sinks_box_clone = sinks_box.clone();
     let sources_box_clone = sources_box.clone();
 
@@ -353,7 +442,7 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
     let sources_data = audio_guard.list_sources();
     drop(audio_guard);
 
-    update_streams(&streams_box, &streams_data, audio_clone.clone());
+    stream_list.update(&streams_data, &sinks_data, &audio_clone);
     update_devices(&sinks_box, &sinks_data, audio_clone.clone(), true);
     update_devices(&sources_box, &sources_data, audio_clone.clone(), false);
 
@@ -364,204 +453,224 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
         let sources = audio_guard.list_sources();
         drop(audio_guard);
 
-        update_streams(&streams_box_clone, &streams, audio_clone.clone());
+        stream_list.update(&streams, &sinks, &audio_clone);
         update_devices(&sinks_box_clone, &sinks, audio_clone.clone(), true);
         update_devices(&sources_box_clone, &sources, audio_clone.clone(), false);
 
         glib::ControlFlow::Continue
     });
 
-    window.present();
     window
 }
 
-fn update_streams(container: &Box, streams: &[AudioStream], audio: Arc<Mutex<AudioManager>>) {
-    // Group streams by app_name so each app gets a single slider
-    let mut groups: std::collections::BTreeMap<String, Vec<&AudioStream>> =
-        std::collections::BTreeMap::new();
-    for stream in streams {
-        // "Unknown" means APPLICATION_NAME was absent; keep each such stream
-        // separate since they are unrelated apps that happen to lack a name.
-        let key = if stream.app_name == "Unknown" {
-            format!("Unknown\x1f{}", stream.index)
-        } else {
-            stream.app_name.clone()
-        };
-        groups.entry(key).or_default().push(stream);
-    }
+struct StreamList {
+    container: Box,
+    placeholder: Label,
+    rows: BTreeMap<String, StreamRow>,
+    output_menu: gio::Menu,
+    outputs: Vec<(u32, String)>,
+}
 
-    let active_apps: std::collections::HashSet<&str> = groups.keys().map(|s| s.as_str()).collect();
-
-    // Remove widgets for apps that are no longer active
-    let mut to_remove = Vec::new();
-    let mut child = container.first_child();
-    while let Some(widget) = child {
-        let widget_name = widget.widget_name();
-        if let Some(app_name) = widget_name.strip_prefix("stream-app-") {
-            if !active_apps.contains(app_name) {
-                to_remove.push(widget.clone());
-            }
-        }
-        child = widget.next_sibling();
-    }
-    for widget in to_remove {
-        container.remove(&widget);
-    }
-
-    if groups.is_empty() {
-        let mut has_placeholder = false;
-        let mut child = container.first_child();
-        while let Some(widget) = child {
-            if widget.widget_name() == "placeholder" {
-                has_placeholder = true;
-                break;
-            }
-            child = widget.next_sibling();
-        }
-
-        if !has_placeholder {
-            while let Some(child) = container.first_child() {
-                container.remove(&child);
-            }
-
-            let label = Label::builder()
-                .label("No applications playing audio")
-                .css_classes(vec!["volume-label".to_string()])
-                .halign(gtk::Align::Start)
-                .build();
-            label.set_widget_name("placeholder");
-            container.append(&label);
-        }
-        return;
-    }
-
-    let placeholder = container.first_child();
-    if let Some(ref widget) = placeholder {
-        if widget.widget_name() == "placeholder" {
-            container.remove(widget);
+impl StreamList {
+    fn new(container: Box) -> Self {
+        let placeholder = Label::builder()
+            .label("No applications playing audio")
+            .css_classes(vec!["volume-label".to_string()])
+            .halign(gtk::Align::Start)
+            .build();
+        container.append(&placeholder);
+        Self {
+            container,
+            placeholder,
+            rows: BTreeMap::new(),
+            output_menu: gio::Menu::new(),
+            outputs: Vec::new(),
         }
     }
 
-    for (app_name, app_streams) in &groups {
-        let avg_volume = (app_streams.iter().map(|s| s.volume as u64).sum::<u64>()
-            / app_streams.len() as u64) as u32;
-        let indices: Vec<u32> = app_streams.iter().map(|s| s.index).collect();
-        let widget_name = format!("stream-app-{}", app_name);
-
-        let mut existing_widget = None;
-        let mut child = container.first_child();
-        while let Some(widget) = child {
-            if widget.widget_name() == widget_name {
-                existing_widget = Some(widget.clone());
-                break;
+    fn update(
+        &mut self,
+        streams: &[AudioStream],
+        sinks: &[AudioDevice],
+        audio: &Arc<Mutex<AudioManager>>,
+    ) {
+        // Share the menu model across rows, but resolve its action per application.
+        let outputs: Vec<_> = sinks
+            .iter()
+            .map(|sink| (sink.index, sink.description.clone()))
+            .collect();
+        if self.outputs != outputs {
+            self.output_menu.remove_all();
+            for (index, description) in &outputs {
+                let item = gio::MenuItem::new(Some(description), None);
+                item.set_action_and_target_value(Some("playback.route"), Some(&index.to_variant()));
+                self.output_menu.append_item(&item);
             }
-            child = widget.next_sibling();
+            self.outputs = outputs;
         }
 
-        if let Some(widget) = existing_widget {
-            if let Some(stream_box) = widget.downcast_ref::<Box>() {
-                // Update the captured indices so the slider controls any new/removed streams
-                unsafe {
-                    if let Some(ptr) = stream_box.data::<Rc<RefCell<Vec<u32>>>>("stream_indices") {
-                        *ptr.as_ref().borrow_mut() = indices;
-                    }
-                }
-                let children = stream_box.observe_children();
-                // children: 0=header_box, 1=slider_row
-                if let Some(slider_row_widget) = children.item(1) {
-                    if let Some(slider_row) = slider_row_widget.downcast_ref::<Box>() {
-                        let row_children = slider_row.observe_children();
-                        // slider_row children: 0=scale, 1=volume_label
-                        if let Some(scale_widget) = row_children.item(0) {
-                            if let Some(scale) = scale_widget.downcast_ref::<Scale>() {
-                                scale.adjustment().set_value(avg_volume as f64);
-                            }
-                        }
-                        if let Some(vol_widget) = row_children.item(1) {
-                            if let Some(volume_label) = vol_widget.downcast_ref::<Label>() {
-                                volume_label.set_label(&format!("{}%", avg_volume));
-                            }
-                        }
-                    }
-                }
+        // Group streams by app_name so each app gets one slider and output menu.
+        let mut groups: BTreeMap<String, Vec<&AudioStream>> = BTreeMap::new();
+        for stream in streams {
+            let key = if stream.app_name == "Unknown" {
+                format!("Unknown\x1f{}", stream.index)
+            } else {
+                stream.app_name.clone()
+            };
+            groups.entry(key).or_default().push(stream);
+        }
+        self.rows.retain(|key, row| {
+            let keep = groups.contains_key(key);
+            if !keep {
+                self.container.remove(&row.widget);
             }
-        } else {
-            let stream_box = Box::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(4)
-                .build();
-            stream_box.set_widget_name(&widget_name);
+            keep
+        });
+        self.placeholder.set_visible(groups.is_empty());
 
-            // Row 1: icon
-            let header_box = Box::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(0)
-                .build();
-
-            let display_name = &app_streams[0].app_name;
-
-            let icon_label = Label::builder()
-                .label(app_icon(display_name))
-                .css_classes(vec!["stream-icon".to_string()])
-                .build();
-
-            header_box.append(&icon_label);
-
-            // Row 2: slider + volume % inline
-            let slider_row = Box::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(8)
-                .valign(gtk::Align::Center)
-                .build();
-
-            let scale = Scale::builder()
-                .orientation(Orientation::Horizontal)
-                .adjustment(&gtk::Adjustment::new(
-                    avg_volume as f64,
-                    0.0,
-                    100.0,
-                    1.0,
-                    10.0,
-                    0.0,
-                ))
-                .hexpand(true)
-                .draw_value(false)
-                .build();
-
-            let volume_label = Label::builder()
-                .label(format!("{}%", avg_volume))
-                .css_classes(vec!["stream-volume-label".to_string()])
-                .halign(gtk::Align::End)
-                .build();
-
-            // Store indices in a shared cell so refresh cycles can update them
-            // without recreating the widget (keeps slider stable during drags)
-            let indices_cell = Rc::new(RefCell::new(indices));
-            let indices_cell_clone = indices_cell.clone();
-            unsafe {
-                stream_box.set_data("stream_indices", indices_cell);
-            }
-
-            let audio_clone = audio.clone();
-            let volume_label_clone = volume_label.clone();
-            scale.connect_change_value(move |_scale, _scroll, value| {
-                let value = value as u32;
-                let audio = audio_clone.lock().unwrap();
-                for &idx in indices_cell_clone.borrow().iter() {
-                    audio.set_sink_input_volume(idx, value);
-                }
-                volume_label_clone.set_label(&format!("{}%", value));
-                gtk::glib::Propagation::Proceed
+        for (key, streams) in groups {
+            let first = streams[0];
+            let row = self.rows.entry(key).or_insert_with(|| {
+                let row = StreamRow::new(&first.app_name, &self.output_menu, audio);
+                self.container.append(&row.widget);
+                row
             });
-
-            slider_row.append(&scale);
-            slider_row.append(&volume_label);
-
-            // children order: 0=header_box, 1=slider_row
-            stream_box.append(&header_box);
-            stream_box.append(&slider_row);
-            container.append(&stream_box);
+            row.update(&streams, &self.outputs);
         }
+    }
+}
+
+struct StreamRow {
+    widget: Box,
+    scale: Scale,
+    volume_label: Label,
+    output_button: MenuButton,
+    route: gio::SimpleAction,
+    indices: Rc<RefCell<Vec<u32>>>,
+}
+
+impl StreamRow {
+    // An invalid sink index means the app has streams on different outputs.
+    const MIXED_OUTPUTS: u32 = u32::MAX;
+
+    fn new(app_name: &str, output_menu: &gio::Menu, audio: &Arc<Mutex<AudioManager>>) -> Self {
+        let widget = Box::new(Orientation::Horizontal, 4);
+        let icon = Label::builder()
+            .label(app_icon(app_name))
+            .css_classes(vec!["stream-icon".to_string()])
+            .build();
+        let slider_row = Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk::Align::Center)
+            .build();
+        let scale = Scale::builder()
+            .orientation(Orientation::Horizontal)
+            .adjustment(&gtk::Adjustment::new(0.0, 0.0, 100.0, 1.0, 10.0, 0.0))
+            .hexpand(true)
+            .draw_value(false)
+            .build();
+        let volume_label = Label::builder()
+            .css_classes(vec!["stream-volume-label".to_string()])
+            .halign(gtk::Align::End)
+            .build();
+        let output_button = MenuButton::builder()
+            .icon_name("pan-down-symbolic")
+            .css_classes(vec!["flat".to_string(), "stream-output-menu".to_string()])
+            .valign(gtk::Align::Center)
+            .menu_model(output_menu)
+            .build();
+
+        // Both controls use the latest stream IDs without rebuilding the row on refresh.
+        let indices = Rc::new(RefCell::new(Vec::new()));
+        scale.connect_change_value({
+            let indices = indices.clone();
+            let audio = audio.clone();
+            let volume_label = volume_label.clone();
+            move |_, _, value| {
+                let value = value as u32;
+                let audio = audio.lock().unwrap();
+                for &index in indices.borrow().iter() {
+                    audio.set_sink_input_volume(index, value);
+                }
+                volume_label.set_label(&format!("{value}%"));
+                glib::Propagation::Proceed
+            }
+        });
+
+        let route = gio::SimpleAction::new_stateful(
+            "route",
+            Some(glib::VariantTy::UINT32),
+            &Self::MIXED_OUTPUTS.to_variant(),
+        );
+        route.connect_activate({
+            let indices = indices.clone();
+            let audio = audio.clone();
+            move |_, target| {
+                if let Some(sink_index) = target.and_then(|value| value.get::<u32>()) {
+                    audio
+                        .lock()
+                        .unwrap()
+                        .move_sink_inputs(&indices.borrow(), sink_index);
+                }
+            }
+        });
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&route);
+        output_button.insert_action_group("playback", Some(&actions));
+
+        slider_row.append(&scale);
+        slider_row.append(&volume_label);
+        widget.append(&icon);
+        widget.append(&slider_row);
+        widget.append(&output_button);
+        Self {
+            widget,
+            scale,
+            volume_label,
+            output_button,
+            route,
+            indices,
+        }
+    }
+
+    fn update(&self, streams: &[&AudioStream], outputs: &[(u32, String)]) {
+        *self.indices.borrow_mut() = streams.iter().map(|stream| stream.index).collect();
+        let volume = streams
+            .iter()
+            .map(|stream| u64::from(stream.volume))
+            .sum::<u64>()
+            / streams.len() as u64;
+        self.scale.set_value(volume as f64);
+        self.volume_label.set_label(&format!("{volume}%"));
+
+        let first = streams[0];
+        let sink_index = if streams
+            .iter()
+            .all(|stream| stream.sink_index == first.sink_index)
+        {
+            first.sink_index
+        } else {
+            Self::MIXED_OUTPUTS
+        };
+        // Refresh from the actual route, not from the last item clicked.
+        let state = sink_index.to_variant();
+        if self.route.state().as_ref() != Some(&state) {
+            self.route.set_state(&state);
+        }
+        let output = outputs
+            .iter()
+            .find_map(|(index, description)| (*index == sink_index).then_some(description.as_str()))
+            .unwrap_or(if sink_index == Self::MIXED_OUTPUTS {
+                "Multiple outputs"
+            } else {
+                "Unknown output"
+            });
+        self.output_button.set_sensitive(!outputs.is_empty());
+        self.output_button.set_tooltip_text(Some(&format!(
+            "Playback output for {}: {output}",
+            first.app_name
+        )));
     }
 }
 
