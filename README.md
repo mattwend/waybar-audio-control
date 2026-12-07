@@ -7,6 +7,7 @@ Displays a popup in the top-right corner of the screen with per-application volu
 ## Features
 
 - **Per-application volume control** — streams are grouped by application name so each app gets one slider regardless of how many PulseAudio sink inputs it opens
+- **Per-application output routing** — click the arrow next to an app’s slider to fade in its output choices inline. The app’s current output is marked when all its streams share one.
 - **Playback device selection** — lists all sinks, marks the current default, click to switch
 - **Input device selection** — lists all sources (monitors excluded), marks the current default, click to switch
 - **Persistent background process** — the process stays alive and `SIGUSR1` toggles the window, so subsequent clicks are instant
