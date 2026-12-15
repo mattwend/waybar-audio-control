@@ -1,9 +1,8 @@
 use crate::audio::{AudioDevice, AudioManager, AudioStream};
-use glib::variant::ToVariant;
 use gtk::prelude::*;
 use gtk::{
-    gio, Application, ApplicationWindow, Box, Button, Label, MenuButton, Orientation, Scale,
-    Separator,
+    Application, ApplicationWindow, Box, Button, Image, Label, Orientation, Revealer,
+    RevealerTransitionType, Scale, Separator, ToggleButton,
 };
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
@@ -102,6 +101,25 @@ window {{
     color: @_subtext;
     font-size: 12px;
     min-width: 36px;
+}}
+
+.stream-output-toggle {{
+    background: transparent;
+    border-radius: 6px;
+    color: @_subtext;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+}}
+
+.stream-output-toggle:hover,
+.stream-output-toggle:checked {{
+    background: @_surface_hover;
+    color: @_fg;
+}}
+
+.stream-output-choice {{
+    font-size: 13px;
 }}
 
 scale {{
@@ -432,7 +450,7 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
     window.set_child(Some(&main_box));
 
     let audio_clone = audio.clone();
-    let mut stream_list = StreamList::new(streams_box);
+    let mut stream_list = StreamList::new(streams_box, &window);
     let sinks_box_clone = sinks_box.clone();
     let sources_box_clone = sources_box.clone();
 
@@ -467,23 +485,32 @@ struct StreamList {
     container: Box,
     placeholder: Label,
     rows: BTreeMap<String, StreamRow>,
-    output_menu: gio::Menu,
+    open_output: Rc<glib::WeakRef<ToggleButton>>,
     outputs: Vec<(u32, String)>,
 }
 
 impl StreamList {
-    fn new(container: Box) -> Self {
+    fn new(container: Box, window: &ApplicationWindow) -> Self {
         let placeholder = Label::builder()
             .label("No applications playing audio")
             .css_classes(vec!["volume-label".to_string()])
             .halign(gtk::Align::Start)
             .build();
         container.append(&placeholder);
+        let open_output = Rc::new(glib::WeakRef::<ToggleButton>::new());
+        window.connect_hide({
+            let open_output = open_output.clone();
+            move |_| {
+                if let Some(button) = open_output.upgrade() {
+                    button.set_active(false);
+                }
+            }
+        });
         Self {
             container,
             placeholder,
             rows: BTreeMap::new(),
-            output_menu: gio::Menu::new(),
+            open_output,
             outputs: Vec::new(),
         }
     }
@@ -494,22 +521,16 @@ impl StreamList {
         sinks: &[AudioDevice],
         audio: &Arc<Mutex<AudioManager>>,
     ) {
-        // Share the menu model across rows, but resolve its action per application.
         let outputs: Vec<_> = sinks
             .iter()
             .map(|sink| (sink.index, sink.description.clone()))
             .collect();
-        if self.outputs != outputs {
-            self.output_menu.remove_all();
-            for (index, description) in &outputs {
-                let item = gio::MenuItem::new(Some(description), None);
-                item.set_action_and_target_value(Some("playback.route"), Some(&index.to_variant()));
-                self.output_menu.append_item(&item);
-            }
+        let outputs_changed = self.outputs != outputs;
+        if outputs_changed {
             self.outputs = outputs;
         }
 
-        // Group streams by app_name so each app gets one slider and output menu.
+        // Group streams by app_name so each app gets one slider and output list.
         let mut groups: BTreeMap<String, Vec<&AudioStream>> = BTreeMap::new();
         for stream in streams {
             let key = if stream.app_name == "Unknown" {
@@ -523,15 +544,17 @@ impl StreamList {
             let keep = groups.contains_key(key);
             if !keep {
                 self.container.remove(&row.widget);
+            } else if outputs_changed {
+                row.set_outputs(&self.outputs, audio);
             }
             keep
         });
         self.placeholder.set_visible(groups.is_empty());
 
         for (key, streams) in groups {
-            let first = streams[0];
             let row = self.rows.entry(key).or_insert_with(|| {
-                let row = StreamRow::new(&first.app_name, &self.output_menu, audio);
+                let mut row = StreamRow::new(&streams[0].app_name, &self.open_output, audio);
+                row.set_outputs(&self.outputs, audio);
                 self.container.append(&row.widget);
                 row
             });
@@ -544,17 +567,26 @@ struct StreamRow {
     widget: Box,
     scale: Scale,
     volume_label: Label,
-    output_button: MenuButton,
-    route: gio::SimpleAction,
+    output_button: ToggleButton,
+    output_list: Box,
+    output_choices: Vec<OutputChoice>,
     indices: Rc<RefCell<Vec<u32>>>,
 }
 
-impl StreamRow {
-    // An invalid sink index means the app has streams on different outputs.
-    const MIXED_OUTPUTS: u32 = u32::MAX;
+struct OutputChoice {
+    index: u32,
+    button: Button,
+    check: Image,
+}
 
-    fn new(app_name: &str, output_menu: &gio::Menu, audio: &Arc<Mutex<AudioManager>>) -> Self {
-        let widget = Box::new(Orientation::Horizontal, 4);
+impl StreamRow {
+    fn new(
+        app_name: &str,
+        open_output: &Rc<glib::WeakRef<ToggleButton>>,
+        audio: &Arc<Mutex<AudioManager>>,
+    ) -> Self {
+        let widget = Box::new(Orientation::Vertical, 0);
+        let controls = Box::new(Orientation::Horizontal, 4);
         let icon = Label::builder()
             .label(app_icon(app_name))
             .css_classes(vec!["stream-icon".to_string()])
@@ -574,12 +606,52 @@ impl StreamRow {
             .css_classes(vec!["stream-volume-label".to_string()])
             .halign(gtk::Align::End)
             .build();
-        let output_button = MenuButton::builder()
+        let output_button = ToggleButton::builder()
             .icon_name("pan-down-symbolic")
-            .css_classes(vec!["flat".to_string(), "stream-output-menu".to_string()])
+            .css_classes(vec!["flat".to_string(), "stream-output-toggle".to_string()])
             .valign(gtk::Align::Center)
-            .menu_model(output_menu)
             .build();
+        output_button.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Playback output for {app_name}"
+        ))]);
+        let output_list = Box::builder()
+            .orientation(Orientation::Vertical)
+            .margin_start(24)
+            .margin_top(2)
+            .build();
+        let fade = Revealer::builder()
+            .transition_type(RevealerTransitionType::Crossfade)
+            .transition_duration(160)
+            .child(&output_list)
+            .build();
+        // Crossfade keeps its layout space even when hidden; collapse it with an outer revealer.
+        let revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::SlideDown)
+            .transition_duration(160)
+            .child(&fade)
+            .build();
+        output_button.connect_toggled({
+            let revealer = revealer.clone();
+            let open_output = open_output.clone();
+            move |button| {
+                let expanded = button.is_active();
+                if expanded {
+                    if let Some(previous) = open_output.upgrade() {
+                        previous.set_active(false);
+                    }
+                    open_output.set(Some(button));
+                } else if open_output.upgrade().as_ref() == Some(button) {
+                    open_output.set(None);
+                }
+                button.set_icon_name(if expanded {
+                    "pan-up-symbolic"
+                } else {
+                    "pan-down-symbolic"
+                });
+                revealer.set_reveal_child(expanded);
+                fade.set_reveal_child(expanded);
+            }
+        });
 
         // Both controls use the latest stream IDs without rebuilding the row on refresh.
         let indices = Rc::new(RefCell::new(Vec::new()));
@@ -598,39 +670,80 @@ impl StreamRow {
             }
         });
 
-        let route = gio::SimpleAction::new_stateful(
-            "route",
-            Some(glib::VariantTy::UINT32),
-            &Self::MIXED_OUTPUTS.to_variant(),
-        );
-        route.connect_activate({
-            let indices = indices.clone();
-            let audio = audio.clone();
-            move |_, target| {
-                if let Some(sink_index) = target.and_then(|value| value.get::<u32>()) {
-                    audio
-                        .lock()
-                        .unwrap()
-                        .move_sink_inputs(&indices.borrow(), sink_index);
-                }
-            }
-        });
-        let actions = gio::SimpleActionGroup::new();
-        actions.add_action(&route);
-        output_button.insert_action_group("playback", Some(&actions));
-
         slider_row.append(&scale);
         slider_row.append(&volume_label);
-        widget.append(&icon);
-        widget.append(&slider_row);
-        widget.append(&output_button);
+        controls.append(&icon);
+        controls.append(&slider_row);
+        controls.append(&output_button);
+        widget.append(&controls);
+        widget.append(&revealer);
         Self {
             widget,
             scale,
             volume_label,
             output_button,
-            route,
+            output_list,
+            output_choices: Vec::new(),
             indices,
+        }
+    }
+
+    fn set_outputs(&mut self, outputs: &[(u32, String)], audio: &Arc<Mutex<AudioManager>>) {
+        for choice in self.output_choices.drain(..) {
+            self.output_list.remove(&choice.button);
+        }
+        if outputs.is_empty() {
+            self.output_button.set_active(false);
+        }
+        self.output_button.set_sensitive(!outputs.is_empty());
+
+        for (index, description) in outputs {
+            let index = *index;
+            let check = Image::from_icon_name("object-select-symbolic");
+            check.set_opacity(0.0);
+            let label = Label::builder()
+                .label(description)
+                .hexpand(true)
+                .xalign(0.0)
+                // Long device names should not widen the popup when the list opens.
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(18)
+                .build();
+            let content = Box::new(Orientation::Horizontal, 6);
+            content.append(&check);
+            content.append(&label);
+
+            let button = Button::builder()
+                .css_classes(vec![
+                    "flat".to_string(),
+                    "device-item".to_string(),
+                    "stream-output-choice".to_string(),
+                ])
+                .tooltip_text(description)
+                .child(&content)
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(description)]);
+            button.connect_clicked({
+                let output_button = self.output_button.downgrade();
+                let indices = self.indices.clone();
+                let audio = audio.clone();
+                move |_| {
+                    audio
+                        .lock()
+                        .unwrap()
+                        .move_sink_inputs(&indices.borrow(), index);
+                    if let Some(output_button) = output_button.upgrade() {
+                        output_button.grab_focus();
+                        output_button.set_active(false);
+                    }
+                }
+            });
+            self.output_list.append(&button);
+            self.output_choices.push(OutputChoice {
+                index,
+                button,
+                check,
+            });
         }
     }
 
@@ -645,28 +758,41 @@ impl StreamRow {
         self.volume_label.set_label(&format!("{volume}%"));
 
         let first = streams[0];
-        let sink_index = if streams
+        let sink_index = streams
             .iter()
             .all(|stream| stream.sink_index == first.sink_index)
-        {
-            first.sink_index
-        } else {
-            Self::MIXED_OUTPUTS
-        };
+            .then_some(first.sink_index);
         // Refresh from the actual route, not from the last item clicked.
-        let state = sink_index.to_variant();
-        if self.route.state().as_ref() != Some(&state) {
-            self.route.set_state(&state);
+        for choice in &self.output_choices {
+            let selected = Some(choice.index) == sink_index;
+            if selected != choice.button.has_css_class("default") {
+                if selected {
+                    choice.check.set_opacity(1.0);
+                    choice.button.add_css_class("default");
+                    choice
+                        .button
+                        .update_property(&[gtk::accessible::Property::Description(
+                            "Current output",
+                        )]);
+                } else {
+                    choice.check.set_opacity(0.0);
+                    choice.button.remove_css_class("default");
+                    choice
+                        .button
+                        .reset_property(gtk::AccessibleProperty::Description);
+                }
+            }
         }
         let output = outputs
             .iter()
-            .find_map(|(index, description)| (*index == sink_index).then_some(description.as_str()))
-            .unwrap_or(if sink_index == Self::MIXED_OUTPUTS {
+            .find_map(|(index, description)| {
+                (Some(*index) == sink_index).then_some(description.as_str())
+            })
+            .unwrap_or(if sink_index.is_none() {
                 "Multiple outputs"
             } else {
                 "Unknown output"
             });
-        self.output_button.set_sensitive(!outputs.is_empty());
         self.output_button.set_tooltip_text(Some(&format!(
             "Playback output for {}: {output}",
             first.app_name
