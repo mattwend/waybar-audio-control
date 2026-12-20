@@ -22,11 +22,87 @@ pub struct AudioDevice {
     pub name: String,
     pub description: String,
     pub is_default: bool,
+    pub is_airplay: bool,
+}
+
+const GROUP_NAME: &str = "waybar_airplay_group";
+const COMBINE_MODULE: &str = "module-combine-sink";
+
+fn is_airplay(name: &str, api: Option<&str>) -> bool {
+    name != GROUP_NAME
+        && (matches!(api, Some("raop" | "airplay"))
+            || name.starts_with("raop_output.")
+            || name.starts_with("raop_sink.")
+            || name.starts_with("airplay_output."))
+}
+
+fn group_args(names: &[String]) -> Option<String> {
+    // Sink names become both Pulse module arguments and a comma-separated list.
+    let mut members = names.to_vec();
+    members.sort();
+    members.dedup();
+    if members.len() < 2
+        || members.iter().any(|name| {
+            name.is_empty()
+                || name == GROUP_NAME
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-:%".contains(&c))
+        })
+    {
+        return None;
+    }
+    // PipeWire also accepts PulseAudio's `slaves` spelling.
+    Some(format!(
+        "sink_name={GROUP_NAME} slaves={}",
+        members.join(",")
+    ))
+}
+
+fn is_group_module(name: &str, args: &str) -> bool {
+    name == COMBINE_MODULE
+        && args
+            .split_ascii_whitespace()
+            .any(|arg| arg.strip_prefix("sink_name=") == Some(GROUP_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_airplay_outputs_but_not_the_group() {
+        assert!(is_airplay("raop_output.kitchen", None));
+        assert!(is_airplay("raop_sink.office.local.192.168.1.3.7000", None));
+        assert!(is_airplay("custom", Some("raop")));
+        assert!(!is_airplay("alsa_output.local", None));
+        assert!(!is_airplay(GROUP_NAME, Some("raop")));
+    }
+
+    #[test]
+    fn combines_only_distinct_selected_outputs() {
+        let args = group_args(&["b".into(), "a".into(), "a".into()]).unwrap();
+        assert_eq!(args, "sink_name=waybar_airplay_group slaves=a,b");
+        assert!(is_group_module(COMBINE_MODULE, &args));
+        assert!(!is_group_module("module-null-sink", &args));
+        assert!(!is_group_module(
+            COMBINE_MODULE,
+            "sink_name=waybar_airplay_group_other"
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_groups() {
+        for name in ["a", "", GROUP_NAME, "b,c", "b sink_name=other"] {
+            assert!(group_args(&["a".into(), name.into()]).is_none());
+        }
+    }
 }
 
 pub struct AudioManager {
-    mainloop: Rc<RefCell<Mainloop>>,
+    // Drop the context first: pending module operations use the mainloop during teardown.
     context: Rc<RefCell<Context>>,
+    mainloop: Rc<RefCell<Mainloop>>,
 }
 
 impl AudioManager {
@@ -69,7 +145,58 @@ impl AudioManager {
         Ok(Self { mainloop, context })
     }
 
-    pub fn list_sink_inputs(&self) -> Vec<AudioStream> {
+    // Look up the server-side module, not just its sink: it survives popup restarts.
+    pub fn airplay_group(&self) -> Option<u32> {
+        let group = Rc::new(std::cell::Cell::new(None));
+        let result = group.clone();
+        let op = self
+            .context
+            .borrow()
+            .introspect()
+            .get_module_info_list(move |item| {
+                if let libpulse_binding::callbacks::ListResult::Item(info) = item {
+                    if is_group_module(
+                        info.name.as_deref().unwrap_or_default(),
+                        info.argument.as_deref().unwrap_or_default(),
+                    ) {
+                        result.set(Some(info.index));
+                    }
+                }
+            });
+        while op.get_state() == libpulse_binding::operation::State::Running {
+            if !matches!(
+                self.mainloop.borrow_mut().iterate(true),
+                libpulse_binding::mainloop::standard::IterateResult::Success(_)
+            ) {
+                break;
+            }
+        }
+        group.get()
+    }
+
+    pub fn create_airplay_group(&self, names: &[String], mut done: impl FnMut(bool) + 'static) {
+        let Some(args) = group_args(names) else {
+            done(false);
+            return;
+        };
+        self.context
+            .borrow()
+            .introspect()
+            .load_module(COMBINE_MODULE, &args, move |index| {
+                done(index != libpulse_binding::def::INVALID_INDEX);
+            });
+        self.flush();
+    }
+
+    pub fn remove_airplay_group(&self, module: u32, done: impl FnMut(bool) + 'static) {
+        self.context
+            .borrow()
+            .introspect()
+            .unload_module(module, done);
+        self.flush();
+    }
+
+    pub fn list_sink_inputs(&self, group: Option<u32>) -> Vec<AudioStream> {
         let streams = Rc::new(RefCell::new(Vec::new()));
         let streams_clone = streams.clone();
         let done = Rc::new(RefCell::new(false));
@@ -79,6 +206,10 @@ impl AudioManager {
 
         introspector.get_sink_input_info_list(move |result| match result {
             libpulse_binding::callbacks::ListResult::Item(info) => {
+                // The combine module's own forwarding streams are not applications.
+                if group.is_some() && info.owner_module == group {
+                    return;
+                }
                 let mut result_vec = streams_clone.borrow_mut();
 
                 let volume_percent = if info.volume.len() > 0 {
@@ -149,16 +280,16 @@ impl AudioManager {
                 let mut result_vec = devices_clone.borrow_mut();
                 result_vec.push(AudioDevice {
                     index: info.index,
-                    name: info
-                        .name
-                        .as_ref()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default(),
-                    description: info
-                        .description
-                        .as_ref()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default(),
+                    name: info.name.as_deref().unwrap_or_default().to_owned(),
+                    is_airplay: is_airplay(
+                        info.name.as_deref().unwrap_or_default(),
+                        info.proplist.get_str("device.api").as_deref(),
+                    ),
+                    description: if info.name.as_deref() == Some(GROUP_NAME) {
+                        "AirPlay Group".to_owned()
+                    } else {
+                        info.description.as_deref().unwrap_or_default().to_owned()
+                    },
                     is_default: false,
                 });
             }
@@ -221,6 +352,7 @@ impl AudioManager {
                 result_vec.push(AudioDevice {
                     index: info.index,
                     name: name.to_string(),
+                    is_airplay: false,
                     description: info
                         .description
                         .as_ref()
