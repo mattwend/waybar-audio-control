@@ -6,7 +6,7 @@ use gtk::{
 };
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -233,6 +233,20 @@ separator {{
     color: @_fg;
 }}
 
+.settings-button:disabled {{
+    opacity: 0.5;
+}}
+
+.airplay-group,
+.airplay-group label {{
+    color: @_fg;
+    font-size: 13px;
+}}
+
+.airplay-group check {{
+    border-color: @_subtext;
+}}
+
 "#
     )
 }
@@ -409,6 +423,8 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
         .build();
     main_box.append(&sinks_title);
     main_box.append(&sinks_box);
+    let airplay = AirplayPanel::new();
+    main_box.append(&airplay.expander);
 
     let separator2 = Separator::builder()
         .orientation(Orientation::Horizontal)
@@ -449,36 +465,164 @@ pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> Applicati
 
     window.set_child(Some(&main_box));
 
-    let audio_clone = audio.clone();
     let mut stream_list = StreamList::new(streams_box, &window);
-    let sinks_box_clone = sinks_box.clone();
-    let sources_box_clone = sources_box.clone();
-
-    let audio_guard = audio.lock().unwrap();
-    let streams_data = audio_guard.list_sink_inputs();
-    let sinks_data = audio_guard.list_sinks();
-    let sources_data = audio_guard.list_sources();
-    drop(audio_guard);
-
-    stream_list.update(&streams_data, &sinks_data, &audio_clone);
-    update_devices(&sinks_box, &sinks_data, audio_clone.clone(), true);
-    update_devices(&sources_box, &sources_data, audio_clone.clone(), false);
-
-    glib::timeout_add_seconds_local(2, move || {
-        let audio_guard = audio_clone.lock().unwrap();
-        let streams = audio_guard.list_sink_inputs();
+    let mut previous = None;
+    let mut refresh = move || {
+        // PipeWire lists a module before it has finished loading, and the request may
+        // complete during these queries, so check for pending changes first.
+        let airplay_pending = airplay.pending.get();
+        let audio_guard = audio.lock().unwrap();
+        let group = audio_guard.airplay_group();
+        let streams = audio_guard.list_sink_inputs(group);
         let sinks = audio_guard.list_sinks();
         let sources = audio_guard.list_sources();
         drop(audio_guard);
 
-        stream_list.update(&streams, &sinks, &audio_clone);
-        update_devices(&sinks_box_clone, &sinks, audio_clone.clone(), true);
-        update_devices(&sources_box_clone, &sources, audio_clone.clone(), false);
+        stream_list.update(&streams, &sinks, &audio);
+        update_devices(&sinks_box, &sinks, audio.clone(), true);
+        update_devices(&sources_box, &sources, audio.clone(), false);
 
+        if airplay_pending {
+            return;
+        }
+        let speakers: Vec<_> = sinks
+            .iter()
+            .filter(|s| s.is_airplay)
+            .map(|s| (s.name.clone(), s.description.clone()))
+            .collect();
+        let state = (group, speakers);
+        if airplay.stale.get() || previous.as_ref() != Some(&state) {
+            airplay.rebuild(group, &state.1, audio.clone());
+            previous = Some(state);
+        }
+    };
+    refresh();
+    glib::timeout_add_seconds_local(2, move || {
+        refresh();
         glib::ControlFlow::Continue
     });
 
     window
+}
+
+/// State that must survive rebuilding the controls when the speakers or group change.
+struct AirplayPanel {
+    expander: gtk::Expander,
+    controls: Box,
+    error: Label,
+    selected: RefCell<Vec<String>>,
+    pending: Cell<bool>,
+    stale: Cell<bool>,
+}
+
+impl AirplayPanel {
+    fn new() -> Rc<Self> {
+        let controls = Box::new(Orientation::Vertical, 4);
+        let error = Label::builder()
+            .label("AirPlay group change failed")
+            .halign(gtk::Align::Start)
+            .visible(false)
+            .build();
+        let content = Box::new(Orientation::Vertical, 4);
+        content.append(&controls);
+        content.append(&error);
+        let expander = gtk::Expander::builder()
+            .label("Group AirPlay speakers")
+            .css_classes(vec!["airplay-group".to_string()])
+            .child(&content)
+            .build();
+        Rc::new(Self {
+            expander,
+            controls,
+            error,
+            selected: RefCell::new(Vec::new()),
+            pending: Cell::new(false),
+            stale: Cell::new(true),
+        })
+    }
+
+    fn rebuild(
+        self: &Rc<Self>,
+        group: Option<u32>,
+        speakers: &[(String, String)],
+        audio: Arc<Mutex<AudioManager>>,
+    ) {
+        self.stale.set(false);
+        self.expander
+            .set_visible(group.is_some() || speakers.len() >= 2);
+        while let Some(child) = self.controls.first_child() {
+            self.controls.remove(&child);
+        }
+        self.controls.set_sensitive(true);
+        self.selected
+            .borrow_mut()
+            .retain(|name| speakers.iter().any(|(speaker, _)| speaker == name));
+
+        let action = Button::builder()
+            .label(if group.is_some() {
+                "Remove AirPlay Group"
+            } else {
+                "Create AirPlay Group"
+            })
+            .css_classes(vec!["settings-button".to_string()])
+            .build();
+        if group.is_none() {
+            action.set_sensitive(self.selected.borrow().len() >= 2);
+            for (name, description) in speakers {
+                let check = gtk::CheckButton::with_label(description);
+                check.set_tooltip_text(Some(description));
+                // Long speaker names should not widen the popup.
+                if let Some(label) = check.last_child().and_downcast::<Label>() {
+                    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    label.set_max_width_chars(24);
+                }
+                check.set_active(self.selected.borrow().contains(name));
+                check.connect_toggled({
+                    let panel = Rc::downgrade(self);
+                    let name = name.clone();
+                    let action = action.clone();
+                    move |check| {
+                        let Some(panel) = panel.upgrade() else { return };
+                        let mut selected = panel.selected.borrow_mut();
+                        selected.retain(|n| n != &name);
+                        if check.is_active() {
+                            selected.push(name.clone());
+                        }
+                        action.set_sensitive(selected.len() >= 2);
+                    }
+                });
+                self.controls.append(&check);
+            }
+        }
+        action.connect_clicked({
+            let panel = Rc::downgrade(self);
+            move |_| {
+                let Some(panel) = panel.upgrade() else { return };
+                panel.pending.set(true);
+                panel.controls.set_sensitive(false);
+                panel.error.set_visible(false);
+                let done = {
+                    let panel = Rc::downgrade(&panel);
+                    move |ok: bool| {
+                        let Some(panel) = panel.upgrade() else { return };
+                        panel.pending.set(false);
+                        panel.stale.set(true);
+                        if !ok {
+                            panel.error.set_visible(true);
+                            panel.controls.set_sensitive(true);
+                        }
+                    }
+                };
+                let audio = audio.lock().unwrap();
+                if let Some(module) = group {
+                    audio.remove_airplay_group(module, done);
+                } else {
+                    audio.create_airplay_group(&panel.selected.borrow(), done);
+                }
+            }
+        });
+        self.controls.append(&action);
+    }
 }
 
 struct StreamList {

@@ -9,6 +9,7 @@ Displays a popup in the top-right corner of the screen with per-application volu
 - **Per-application volume control** — streams are grouped by application name so each app gets one slider regardless of how many PulseAudio sink inputs it opens
 - **Per-application output routing** — click the arrow next to an app’s slider to fade in its output choices inline. The app’s current output is marked when all its streams share one.
 - **Playback device selection** — lists all sinks, marks the current default, click to switch
+- **AirPlay groups** — send one app or the default output to multiple AirPlay speakers at once
 - **Input device selection** — lists all sources (monitors excluded), marks the current default, click to switch
 - **Persistent background process** — the process stays alive and `SIGUSR1` toggles the window, so subsequent clicks are instant
 - **Dynamic theming** — reads accent, background, and surface colors from `~/.config/omarchy/current/theme/`
@@ -24,6 +25,16 @@ Displays a popup in the top-right corner of the screen with per-application volu
 - gtk4-layer-shell
 - A [Nerd Font](https://www.nerdfonts.com/) for application icons and media control glyphs
 
+## Playing on multiple AirPlay speakers
+
+Your audio server must already expose the speakers as AirPlay (RAOP) sinks and support `module-combine-sink`. When at least two are available:
+
+1. Under **Playback Devices**, expand **Group AirPlay speakers**.
+2. Check two or more speakers and click **Create AirPlay Group**.
+3. After the next refresh, select **AirPlay Group** as the default output or choose it from an application's output list.
+
+Creating a group doesn't reroute audio by itself. To change the speakers, remove the group and create a new one. The group lasts until you remove it or the audio server restarts. Synchronization depends on the audio server and receivers; speakers may play slightly out of sync.
+
 ## Building
 
 ```bash
@@ -34,7 +45,34 @@ The binary will be at `target/release/audio-control`. Install `pavucontrol` on y
 
 ### Nix
 
-From the checkout, run `nix build` to build `./result/bin/audio-control`, or `nix profile install .` to install it on your profile's `PATH`. The Nix package includes `pavucontrol`.
+From the repository root (with Nix flakes enabled):
+
+```sh
+nix run .              # Try the popup without installing it
+nix profile install .  # Install it for your user
+```
+
+The package supports x86_64 and aarch64 Linux, installs `audio-control` and includes `pavucontrol`. It does not configure Waybar or an audio server.
+
+For a flake-based NixOS system, add the flake input:
+
+```nix
+inputs.waybar-audio-control.url = "github:mattwend/waybar-audio-control";
+```
+
+Pass the `inputs` set to your NixOS modules via `specialArgs`, then add this to your configuration and rebuild:
+
+```nix
+{ inputs, pkgs, ... }: {
+  environment.systemPackages = [
+    inputs.waybar-audio-control.packages.${pkgs.stdenv.hostPlatform.system}.default
+  ];
+}
+```
+
+For Home Manager, use the same flake input and package in `home.packages` instead of `environment.systemPackages`. Pass `inputs` through `extraSpecialArgs` (standalone) or `home-manager.extraSpecialArgs` (embedded in NixOS).
+
+Once installed, use `"on-click": "audio-control"` in the [Waybar module](#waybar-integration).
 
 ### Custom styling
 
