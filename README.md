@@ -45,7 +45,34 @@ The binary will be at `target/release/audio-control`. Install `pavucontrol` on y
 
 ### Nix
 
-From the checkout, run `nix build` to build `./result/bin/audio-control`, or `nix profile install .` to install it on your profile's `PATH`. The Nix package includes `pavucontrol`.
+From the repository root (with Nix flakes enabled):
+
+```sh
+nix run .              # Try the popup without installing it
+nix profile install .  # Install it for your user
+```
+
+The package supports x86_64 and aarch64 Linux, installs `audio-control` and includes `pavucontrol`. It does not configure Waybar or an audio server.
+
+For a flake-based NixOS system, add the flake input:
+
+```nix
+inputs.waybar-audio-control.url = "github:mattwend/waybar-audio-control";
+```
+
+Pass the `inputs` set to your NixOS modules via `specialArgs`, then add this to your configuration and rebuild:
+
+```nix
+{ inputs, pkgs, ... }: {
+  environment.systemPackages = [
+    inputs.waybar-audio-control.packages.${pkgs.stdenv.hostPlatform.system}.default
+  ];
+}
+```
+
+For Home Manager, use the same flake input and package in `home.packages` instead of `environment.systemPackages`. Pass `inputs` through `extraSpecialArgs` (standalone) or `home-manager.extraSpecialArgs` (embedded in NixOS).
+
+Once installed, use `"on-click": "audio-control"` in the [Waybar module](#waybar-integration).
 
 ### Custom styling
 
