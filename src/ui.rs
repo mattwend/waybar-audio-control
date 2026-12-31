@@ -1,1077 +1,543 @@
-use crate::audio::{AudioDevice, AudioManager, AudioStream};
-use gtk::prelude::*;
-use gtk::{
-    Application, ApplicationWindow, Box, Button, Image, Label, Orientation, Revealer,
-    RevealerTransitionType, Scale, Separator, ToggleButton,
+use crate::audio::{self, Update};
+use crate::routing::{Command, Device, Selection, Target, View};
+use egui::{vec2, Button, Color32, RichText, Ui};
+use std::{
+    collections::VecDeque,
+    sync::mpsc::{Receiver, Sender},
 };
-use gtk4 as gtk;
-use gtk4_layer_shell::{Edge, Layer, LayerShell};
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-
-fn app_icon(app_name: &str) -> &'static str {
-    let lower = app_name.to_lowercase();
-    if lower.contains("firefox") {
-        "\u{f269}" // nf-fa-firefox
-    } else if lower.contains("chrome") || lower.contains("chromium") {
-        "\u{f268}" // nf-fa-chrome
-    } else if lower.contains("spotify") {
-        "\u{f1bc}" // nf-fa-spotify
-    } else if lower.contains("vlc") {
-        "\u{f04b}" // nf-fa-play
-    } else if lower.contains("mpv") {
-        "\u{f04b}" // nf-fa-play
-    } else if lower.contains("discord") {
-        "\u{f392}" // nf-fa-discord
-    } else if lower.contains("steam") {
-        "\u{f1b6}" // nf-fa-steam
-    } else if lower.contains("telegram") {
-        "\u{f2c6}" // nf-fa-telegram
-    } else if lower.contains("zoom") {
-        "\u{f0c0}" // nf-fa-users
-    } else if lower.contains("brave") {
-        "\u{f268}" // nf-fa-chrome (similar)
-    } else if lower.contains("obs") {
-        "\u{f03d}" // nf-fa-video_camera
-    } else if lower.contains("pulse") || lower.contains("audio") {
-        "\u{f028}" // nf-fa-volume_up
-    } else {
-        "\u{f001}" // nf-fa-music
-    }
-}
-
-fn build_css() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let theme_dir = format!("{}/.config/omarchy/current/theme", home);
-
-    // Parse fg/bg from waybar.css — same source waybar uses.
-    // We use private names (_fg, _bg) to avoid conflicts with GTK4 reserved color names.
-    let fg = parse_color_from_file(&format!("{}/waybar.css", theme_dir), "foreground")
-        .unwrap_or_else(|| "#cdd6f4".to_string());
-    let bg = parse_color_from_file(&format!("{}/waybar.css", theme_dir), "background")
-        .unwrap_or_else(|| "#1e1e2e".to_string());
-
-    // accent is not in waybar.css; read it from colors.toml
-    let accent = parse_color_from_file(&format!("{}/colors.toml", theme_dir), "accent")
-        .unwrap_or_else(|| "#f5c2e7".to_string());
-
-    format!(
-        r#"
-@define-color _fg {fg};
-@define-color _bg {bg};
-@define-color _accent {accent};
-@define-color _surface alpha(@_fg, 0.08);
-@define-color _surface_hover alpha(@_fg, 0.14);
-@define-color _surface_disabled alpha(@_fg, 0.04);
-@define-color _subtext alpha(@_fg, 0.55);
-
-window {{
-    background-color: @_bg;
-    padding: 16px;
-}}
-
-.app-label {{
-    color: @_fg;
-    font-size: 14px;
-    font-weight: 500;
-    margin-bottom: 4px;
-}}
-
-.volume-label {{
-    color: @_subtext;
-    font-size: 12px;
-    margin-bottom: 8px;
-}}
-
-.stream-icon {{
-    font-size: 15px;
-    margin-right: 8px;
-    color: @_fg;
-}}
-
-.stream-app-label {{
-    color: @_fg;
-    font-size: 14px;
-    font-weight: 500;
-}}
-
-.stream-volume-label {{
-    color: @_subtext;
-    font-size: 12px;
-    min-width: 36px;
-}}
-
-.stream-output-toggle {{
-    background: transparent;
-    border-radius: 6px;
-    color: @_subtext;
-    min-width: 22px;
-    min-height: 22px;
-    padding: 0;
-}}
-
-.stream-output-toggle:hover,
-.stream-output-toggle:checked {{
-    background: @_surface_hover;
-    color: @_fg;
-}}
-
-.stream-output-choice {{
-    font-size: 13px;
-}}
-
-scale {{
-    min-width: 200px;
-    min-height: 6px;
-    margin: 4px 0;
-    margin-left: 0;
-    padding-left: 0;
-}}
-
-scale slider {{
-    background-color: @_accent;
-    border-radius: 50%;
-    min-width: 16px;
-    min-height: 16px;
-    border: none;
-    box-shadow: none;
-}}
-
-scale trough {{
-    background-color: @_surface;
-    border-radius: 6px;
-    min-height: 6px;
-    border: none;
-}}
-
-scale highlight {{
-    background-color: @_fg;
-    border-radius: 6px;
-}}
-
-scale:disabled slider {{
-    background-color: @_subtext;
-}}
-
-scale:disabled trough {{
-    background-color: @_surface_disabled;
-}}
-
-scale:disabled highlight {{
-    background-color: @_subtext;
-}}
-
-.section-title {{
-    color: @_accent;
-    font-size: 13px;
-    font-weight: 600;
-    margin-top: 12px;
-    margin-bottom: 8px;
-}}
-
-.device-item {{
-    color: @_subtext;
-    padding: 8px 12px;
-    margin: 2px;
-    transition: background-color 0.2s ease;
-}}
-
-.device-item:hover {{
-    background-color: @_surface_hover;
-}}
-
-.device-item.default {{
-    background-color: @_surface;
-    color: @_fg;
-    
-}}
-
-.device-item.default:hover {{
-    background-color: @_surface_hover;
-}}
-
-.device-icon {{
-    font-size: 16px;
-    margin-right: 8px;
-}}
-
-.device-label {{
-    font-size: 13px;
-    font-weight: 500;
-}}
-
-separator {{
-    background-color: @_surface;
-    min-height: 1px;
-    margin: 12px 0;
-}}
-
-.container-box {{
-    padding: 8px;
-}}
-
-.backdrop-capture {{
-    background-color: rgba(0, 0, 0, 0.02);
-    border-radius: 0;
-    padding: 0;
-}}
-
-.settings-button {{
-    background: @_surface;
-    color: @_subtext;
-    border: none;
-    border-radius: 6px;
-    padding: 6px 12px;
-    font-size: 13px;
-    margin-top: 4px;
-}}
-
-.settings-button:hover {{
-    background: @_surface_hover;
-    color: @_fg;
-}}
-
-.settings-button:disabled {{
-    opacity: 0.5;
-}}
-
-.airplay-group,
-.airplay-group label {{
-    color: @_fg;
-    font-size: 13px;
-}}
-
-.airplay-group check {{
-    border-color: @_subtext;
-}}
-
-"#
-    )
-}
-
-/// Parse a `key = "value"` (TOML) or `@define-color key value;` (CSS) line from a file.
-fn parse_color_from_file(path: &str, key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        // CSS: @define-color foreground #ffcead;
-        if let Some(rest) = line.strip_prefix("@define-color") {
-            let rest = rest.trim().trim_end_matches(';');
-            if let Some((k, v)) = rest.split_once(char::is_whitespace) {
-                if k.trim() == key {
-                    return Some(v.trim().to_string());
-                }
-            }
-        }
-        // TOML: accent = "#7d82d9"
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == key {
-                return Some(v.trim().trim_matches('"').to_string());
-            }
-        }
-    }
-    None
-}
-
-pub fn setup_layer_shell(window: &ApplicationWindow) {
-    window.init_layer_shell();
-    window.set_layer(Layer::Overlay);
-    window.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::OnDemand);
-    window.set_anchor(Edge::Top, true);
-    window.set_anchor(Edge::Right, true);
-    window.set_margin(Edge::Top, 6);
-    window.set_margin(Edge::Right, 10);
-}
 
 #[derive(Clone, Copy)]
-pub struct ModuleAnchor {
-    cursor_x: i32,
-    cursor_y: i32,
-    icon_offset: i32,
+struct Ink {
+    canvas: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    line: Color32,
+    tint: Color32,
 }
 
-impl ModuleAnchor {
-    pub fn parse(args: &[std::ffi::OsString]) -> Option<Self> {
-        let [percent, width, inset, cursor] = args else { return None };
-        let percent: i32 = percent.to_str()?.parse().ok()?;
-        let width: i32 = width.to_str()?.parse().ok()?;
-        let inset: i32 = inset.to_str()?.parse().ok()?;
-        if !(0..=100).contains(&percent) || !(1..=1000).contains(&width) || !(0..width).contains(&inset) {
+fn color(contents: &str, key: &str) -> Option<Color32> {
+    contents.lines().find_map(|line| {
+        let line = line.trim();
+        let (name, value) = if let Some(css) = line.strip_prefix("@define-color ") {
+            css.trim().split_once(char::is_whitespace)?
+        } else {
+            line.split_once('=')?
+        };
+        if name.trim() != key {
             return None;
         }
-        let (x, y) = cursor.to_str()?.split_once(',')?;
-        Some(Self {
-            cursor_x: x.trim().parse().ok()?,
-            cursor_y: y.trim().parse().ok()?,
-            icon_offset: inset - (percent * width + 50) / 100,
-        })
-    }
+        Color32::from_hex(value.trim().trim_end_matches(';').trim_matches('"')).ok()
+    })
+}
 
-    pub fn apply(self, window: &ApplicationWindow, backdrop: &ApplicationWindow) {
-        let monitors = gtk::prelude::WidgetExt::display(window).monitors();
-        for i in 0..monitors.n_items() {
-            let Some(monitor) = monitors.item(i).and_downcast::<gtk::gdk::Monitor>() else {
-                continue;
-            };
-            let area = monitor.geometry();
-            let local_x = self.cursor_x.saturating_sub(area.x());
-            let local_y = self.cursor_y.saturating_sub(area.y());
-            if !(0..area.width()).contains(&local_x) || !(0..area.height()).contains(&local_y) {
-                continue;
+impl Ink {
+    fn install(ctx: &egui::Context) -> Self {
+        let theme = glib::user_config_dir().join("omarchy/current/theme");
+        let css = std::fs::read_to_string(theme.join("waybar.css")).unwrap_or_default();
+        let toml = std::fs::read_to_string(theme.join("colors.toml")).unwrap_or_default();
+        let canvas = color(&css, "background").unwrap_or(Color32::from_rgb(24, 25, 33));
+        let text = color(&css, "foreground").unwrap_or(Color32::from_rgb(240, 240, 247));
+        let accent = color(&toml, "accent").unwrap_or(Color32::from_rgb(176, 162, 255));
+        let ink = Self {
+            canvas,
+            text,
+            accent,
+            muted: canvas.lerp_to_gamma(text, 0.68),
+            line: canvas.lerp_to_gamma(text, 0.14),
+            tint: canvas.lerp_to_gamma(accent, 0.17),
+        };
+        ctx.all_styles_mut(|style| {
+            for (kind, size) in [
+                (egui::TextStyle::Body, 14.),
+                (egui::TextStyle::Button, 14.),
+                (egui::TextStyle::Small, 12.),
+            ] {
+                style
+                    .text_styles
+                    .insert(kind, egui::FontId::proportional(size));
             }
-
-            let width = window.child().map_or(0, |child| {
-                child.measure(Orientation::Horizontal, -1).1
-            });
-            let left = (local_x + self.icon_offset).clamp(0, (area.width() - width - 8).max(0));
-            window.set_monitor(&monitor);
-            backdrop.set_monitor(&monitor);
-            window.set_anchor(Edge::Right, false);
-            window.set_anchor(Edge::Left, true);
-            window.set_margin(Edge::Left, left);
-            break;
-        }
+            style.spacing.item_spacing = vec2(8., 4.);
+            style.spacing.button_padding = vec2(10., 5.);
+            let v = &mut style.visuals;
+            v.panel_fill = ink.canvas;
+            v.window_fill = ink.canvas;
+            v.override_text_color = Some(ink.text);
+            v.widgets.noninteractive.bg_stroke.color = ink.line;
+            v.widgets.inactive.weak_bg_fill = canvas;
+            v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            v.widgets.hovered.weak_bg_fill = ink.tint;
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1., accent);
+            v.widgets.active.weak_bg_fill = ink.tint;
+            v.widgets.active.bg_stroke = egui::Stroke::new(1., accent);
+            v.selection.bg_fill = ink.tint;
+            v.selection.stroke.color = accent;
+        });
+        ink
     }
 }
 
-pub fn apply_css(window: &ApplicationWindow) {
-    let display = gtk::prelude::WidgetExt::display(window);
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(&build_css());
+struct Notice {
+    message: &'static str,
+    failed: Option<Command>,
+}
 
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+impl Notice {
+    fn show(&self, ui: &mut Ui, view: Option<&View>, ink: Ink) -> Option<Command> {
+        ui.colored_label(ui.visuals().warn_fg_color, self.message);
+        // When combining isn't supported, don't trap someone on the first AirPlay speaker.
+        let Command::Route(target, requested) = self.failed.as_ref()? else {
+            return None;
+        };
+        let view = view?;
+        let current = view.selected(target);
+        if current.is_empty()
+            || requested.len() != current.len() + 1
+            || !current.is_subset(requested)
+        {
+            return None;
+        }
+        let name = requested.difference(&current).next()?;
+        let device = view.outputs.iter().find(|d| d.name == *name && d.airplay)?;
+        let label = match target {
+            Target::Default => format!("Play only on {}", device.label),
+            Target::App(app) => format!("Play {app} only on {}", device.label),
+        };
+        ui.button(RichText::new(label).color(ink.accent))
+            .clicked()
+            .then(|| Command::Route(target.clone(), Selection::from([name.clone()])))
+    }
+}
 
-    let path = glib::user_config_dir().join("waybar-audio-control/style.css");
-    if path.is_file() {
-        let user_provider = gtk::CssProvider::new();
-        user_provider.connect_parsing_error({
-            let path = path.clone();
-            move |_, section, error| {
-                eprintln!(
-                    "{}:{}: {error}",
-                    path.display(),
-                    section.start_location().lines() + 1
+pub struct Popup {
+    ink: Ink,
+    view: Option<View>,
+    commands: Sender<Command>,
+    updates: Receiver<Update>,
+    pending: VecDeque<Command>,
+    expanded: Option<String>,
+    error: Option<Notice>,
+}
+
+impl Popup {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (commands, updates) = audio::start(ctx.clone());
+        Self {
+            ink: Ink::install(ctx),
+            view: None,
+            commands,
+            updates,
+            pending: VecDeque::new(),
+            expanded: None,
+            error: None,
+        }
+    }
+
+    pub fn refresh(&mut self, visible: bool) {
+        self.receive();
+        // Keep watching per-app destinations after dismissal until the last player closes.
+        let watching = self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.groups.iter().any(|g| g.name != view.default));
+        if (visible || watching) && self.pending.is_empty() {
+            self.send(Command::Refresh);
+        }
+    }
+
+    fn send(&mut self, command: Command) {
+        if self.commands.send(command.clone()).is_ok() {
+            self.pending.push_back(command);
+        }
+    }
+
+    fn receive(&mut self) {
+        while let Ok(update) = self.updates.try_recv() {
+            let command = self.pending.pop_front();
+            if update.error.is_some()
+                || !matches!(command, Some(Command::Refresh))
+                || self.view.is_none()
+            {
+                self.error = update.error.map(|message| Notice {
+                    message,
+                    failed: command,
+                });
+            }
+            self.view = update.view;
+        }
+    }
+
+    fn selection(&self, view: &View, target: &Target) -> Selection {
+        self.pending
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                Command::Route(t, selection) if t == target => Some(selection.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| view.selected(target))
+    }
+
+    fn controls(&mut self, ui: &mut Ui) -> Option<Command> {
+        let view = self.view.as_ref()?;
+        let ink = self.ink;
+        let mut action = None;
+        section(ui, "Applications", ink);
+        if view.apps.is_empty() {
+            ui.label(RichText::new("Nothing playing").color(ink.muted));
+        }
+        for (app, streams) in &view.apps {
+            let target = Target::App(app.clone());
+            let selected = self.selection(view, &target);
+
+            ui.push_id(app, |ui| {
+                let expanded = self.expanded.as_ref() == Some(app);
+                if app_header(ui, view, app, &selected, expanded, ink) {
+                    self.expanded = (!expanded).then(|| app.clone());
+                    ui.ctx().request_repaint();
+                }
+                let mut volume = self
+                    .pending
+                    .iter()
+                    .rev()
+                    .find_map(|cmd| match cmd {
+                        Command::Volume(a, v) if a == app => Some(*v),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        streams.iter().map(|s| s.volume).sum::<u32>() / streams.len() as u32
+                    });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = ui.available_width() - 48.;
+                    ui.visuals_mut().selection.bg_fill = ink.accent;
+                    ui.visuals_mut().widgets.inactive.bg_fill = ink.line;
+                    let slider = egui::Slider::new(&mut volume, 0..=100)
+                        .clamping(egui::SliderClamping::Edits)
+                        .show_value(false)
+                        .trailing_fill(true);
+                    if ui.add(slider).changed() {
+                        action = Some(Command::Volume(app.clone(), volume));
+                    }
+                    ui.label(RichText::new(format!("{volume}%")).small().color(ink.muted));
+                });
+
+                if expanded {
+                    egui::Frame::new()
+                        .inner_margin(6)
+                        .corner_radius(10)
+                        .stroke((1., ink.line))
+                        .show(ui, |ui| {
+                            if let Some(next) = picker(ui, view, &selected, ink) {
+                                action = Some(Command::Route(target, next));
+                            }
+                        });
+                }
+            });
+        }
+        section(ui, "Playback devices", ink);
+        let selected = self.selection(view, &Target::Default);
+        if let Some(next) = picker(ui, view, &selected, ink) {
+            action = Some(Command::Route(Target::Default, next));
+        }
+        section(ui, "Input devices", ink);
+        let input = self
+            .pending
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                Command::Input(name) => Some(name),
+                _ => None,
+            })
+            .unwrap_or(&view.input);
+        if view.sources.is_empty() {
+            ui.label(RichText::new("No inputs available").color(ink.muted));
+        }
+        for d in &view.sources {
+            if choice(ui, d, input == &d.name, ink) {
+                action = Some(Command::Input(d.name.clone()));
+            }
+        }
+
+        action
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui) -> (f32, bool) {
+        self.receive();
+        let mut close = false;
+        let mut action = None;
+        let ink = self.ink;
+        let frame = egui::Frame::new().fill(ink.canvas).inner_margin(14);
+        let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sound").size(21.).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(RichText::new("Settings").color(ink.accent))
+                                .clicked()
+                            {
+                                match std::process::Command::new("pavucontrol").spawn() {
+                                    Ok(_) => close = true,
+                                    Err(_) => {
+                                        self.error = Some(Notice {
+                                            message: "Install pavucontrol to open sound settings.",
+                                            failed: None,
+                                        })
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    if let Some(error) = &self.error {
+                        action = error.show(ui, self.view.as_ref(), ink);
+                    }
+                    action = self.controls(ui).or(action.take());
+                    if self.view.is_none() && self.error.is_none() {
+                        ui.label("Connecting to audio…");
+                    }
+                })
+        });
+        if let Some(command) = action {
+            self.error = None;
+            self.send(command);
+            ui.ctx().request_repaint();
+        }
+        (panel.inner.content_size.y + 28., close)
+    }
+}
+
+fn app_header(
+    ui: &mut Ui,
+    view: &View,
+    app: &str,
+    selected: &Selection,
+    expanded: bool,
+    ink: Ink,
+) -> bool {
+    let labels: Vec<_> = view
+        .outputs
+        .iter()
+        .filter(|d| selected.contains(&d.name))
+        .map(|d| d.label.as_str())
+        .collect();
+    let output = match labels.as_slice() {
+        [] => "Multiple outputs".into(),
+        [name] => name.to_string(),
+        _ => format!("{} speakers", labels.len()),
+    };
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width() * 0.39, 26.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(egui::Label::new(app).truncate());
+            },
+        );
+        let arrow = egui::IdSalt::new("arrow");
+        let button = Button::new(RichText::new(output).color(ink.accent))
+            .min_size(vec2(ui.available_width(), 26.))
+            .truncate()
+            .right_text(egui::Atom::custom(arrow, [14., 14.]))
+            .selected(expanded)
+            .atom_ui(ui);
+        if let Some(rect) = button.rect(arrow) {
+            let middle = rect.center();
+            let y = if expanded { -2. } else { 2. };
+            for x in [-4., 4.] {
+                ui.painter().line_segment(
+                    [middle + vec2(x, -y), middle + vec2(0., y)],
+                    (1.6, ink.accent),
                 );
             }
-        });
-        user_provider.load_from_path(path);
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &user_provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-        );
+        }
+        button
+            .response
+            .on_hover_text(format!("Output for {app}: {}", labels.join(", ")))
+            .clicked()
+    })
+    .inner
+}
+
+fn section(ui: &mut Ui, title: &str, ink: Ink) {
+    ui.add_space(5.);
+    ui.separator();
+    ui.add_space(3.);
+    ui.label(RichText::new(title).color(ink.muted).size(13.).strong());
+}
+
+fn picker(ui: &mut Ui, view: &View, selected: &Selection, ink: Ink) -> Option<Selection> {
+    let mut next = None;
+    if view.outputs.is_empty() {
+        ui.label(RichText::new("No outputs available").color(ink.muted));
     }
-}
-
-pub fn build_ui(app: &Application, audio: Arc<Mutex<AudioManager>>) -> ApplicationWindow {
-    let window = ApplicationWindow::builder()
-        .application(app)
-        .decorated(false)
-        .resizable(false)
-        .build();
-    window.add_css_class("audio-control-popup");
-
-    setup_layer_shell(&window);
-    apply_css(&window);
-
-    let main_box = Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(0)
-        .css_classes(vec!["container-box".to_string()])
-        .build();
-
-    let streams_box = Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .build();
-    streams_box.set_widget_name("streams-box");
-
-    let sinks_box = Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .build();
-    sinks_box.set_widget_name("sinks-box");
-
-    let sources_box = Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .build();
-    sources_box.set_widget_name("sources-box");
-
-    let streams_title = Label::builder()
-        .label("Applications")
-        .css_classes(vec!["section-title".to_string()])
-        .halign(gtk::Align::Start)
-        .build();
-    main_box.append(&streams_title);
-    main_box.append(&streams_box);
-
-    let separator1 = Separator::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
-    main_box.append(&separator1);
-
-    let sinks_title = Label::builder()
-        .label("Playback Devices")
-        .css_classes(vec!["section-title".to_string()])
-        .halign(gtk::Align::Start)
-        .build();
-    main_box.append(&sinks_title);
-    main_box.append(&sinks_box);
-    let airplay = AirplayPanel::new();
-    main_box.append(&airplay.expander);
-
-    let separator2 = Separator::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
-    main_box.append(&separator2);
-
-    let sources_title = Label::builder()
-        .label("Input Devices")
-        .css_classes(vec!["section-title".to_string()])
-        .halign(gtk::Align::Start)
-        .build();
-    main_box.append(&sources_title);
-    main_box.append(&sources_box);
-
-    let separator_settings = Separator::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
-    main_box.append(&separator_settings);
-
-    let settings_button = Button::builder()
-        .label("Settings")
-        .css_classes(vec!["settings-button".to_string()])
-        .build();
-    settings_button.connect_clicked({
-        let window = window.downgrade();
-        move |_| {
-            match std::process::Command::new("pavucontrol").spawn() {
-                Ok(_) => {
-                    if let Some(window) = window.upgrade() {
-                        window.close();
-                    }
-                }
-                Err(err) => eprintln!("Could not open pavucontrol: {err}"),
-            }
-        }
-    });
-    main_box.append(&settings_button);
-
-    window.set_child(Some(&main_box));
-
-    let mut stream_list = StreamList::new(streams_box, &window);
-    let mut previous = None;
-    let mut refresh = move || {
-        // PipeWire lists a module before it has finished loading, and the request may
-        // complete during these queries, so check for pending changes first.
-        let airplay_pending = airplay.pending.get();
-        let audio_guard = audio.lock().unwrap();
-        let group = audio_guard.airplay_group();
-        let streams = audio_guard.list_sink_inputs(group);
-        let sinks = audio_guard.list_sinks();
-        let sources = audio_guard.list_sources();
-        drop(audio_guard);
-
-        stream_list.update(&streams, &sinks, &audio);
-        update_devices(&sinks_box, &sinks, audio.clone(), true);
-        update_devices(&sources_box, &sources, audio.clone(), false);
-
-        if airplay_pending {
-            return;
-        }
-        let speakers: Vec<_> = sinks
-            .iter()
-            .filter(|s| s.is_airplay)
-            .map(|s| (s.name.clone(), s.description.clone()))
-            .collect();
-        let state = (group, speakers);
-        if airplay.stale.get() || previous.as_ref() != Some(&state) {
-            airplay.rebuild(group, &state.1, audio.clone());
-            previous = Some(state);
-        }
-    };
-    refresh();
-    glib::timeout_add_seconds_local(2, move || {
-        refresh();
-        glib::ControlFlow::Continue
-    });
-
-    window
-}
-
-/// State that must survive rebuilding the controls when the speakers or group change.
-struct AirplayPanel {
-    expander: gtk::Expander,
-    controls: Box,
-    error: Label,
-    selected: RefCell<Vec<String>>,
-    pending: Cell<bool>,
-    stale: Cell<bool>,
-}
-
-impl AirplayPanel {
-    fn new() -> Rc<Self> {
-        let controls = Box::new(Orientation::Vertical, 4);
-        let error = Label::builder()
-            .label("AirPlay group change failed")
-            .halign(gtk::Align::Start)
-            .visible(false)
-            .build();
-        let content = Box::new(Orientation::Vertical, 4);
-        content.append(&controls);
-        content.append(&error);
-        let expander = gtk::Expander::builder()
-            .label("Group AirPlay speakers")
-            .css_classes(vec!["airplay-group".to_string()])
-            .child(&content)
-            .build();
-        Rc::new(Self {
-            expander,
-            controls,
-            error,
-            selected: RefCell::new(Vec::new()),
-            pending: Cell::new(false),
-            stale: Cell::new(true),
-        })
-    }
-
-    fn rebuild(
-        self: &Rc<Self>,
-        group: Option<u32>,
-        speakers: &[(String, String)],
-        audio: Arc<Mutex<AudioManager>>,
-    ) {
-        self.stale.set(false);
-        self.expander
-            .set_visible(group.is_some() || speakers.len() >= 2);
-        while let Some(child) = self.controls.first_child() {
-            self.controls.remove(&child);
-        }
-        self.controls.set_sensitive(true);
-        self.selected
-            .borrow_mut()
-            .retain(|name| speakers.iter().any(|(speaker, _)| speaker == name));
-
-        let action = Button::builder()
-            .label(if group.is_some() {
-                "Remove AirPlay Group"
-            } else {
-                "Create AirPlay Group"
-            })
-            .css_classes(vec!["settings-button".to_string()])
-            .build();
-        if group.is_none() {
-            action.set_sensitive(self.selected.borrow().len() >= 2);
-            for (name, description) in speakers {
-                let check = gtk::CheckButton::with_label(description);
-                check.set_tooltip_text(Some(description));
-                // Long speaker names should not widen the popup.
-                if let Some(label) = check.last_child().and_downcast::<Label>() {
-                    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                    label.set_max_width_chars(24);
-                }
-                check.set_active(self.selected.borrow().contains(name));
-                check.connect_toggled({
-                    let panel = Rc::downgrade(self);
-                    let name = name.clone();
-                    let action = action.clone();
-                    move |check| {
-                        let Some(panel) = panel.upgrade() else { return };
-                        let mut selected = panel.selected.borrow_mut();
-                        selected.retain(|n| n != &name);
-                        if check.is_active() {
-                            selected.push(name.clone());
-                        }
-                        action.set_sensitive(selected.len() >= 2);
-                    }
-                });
-                self.controls.append(&check);
-            }
-        }
-        action.connect_clicked({
-            let panel = Rc::downgrade(self);
-            move |_| {
-                let Some(panel) = panel.upgrade() else { return };
-                panel.pending.set(true);
-                panel.controls.set_sensitive(false);
-                panel.error.set_visible(false);
-                let done = {
-                    let panel = Rc::downgrade(&panel);
-                    move |ok: bool| {
-                        let Some(panel) = panel.upgrade() else { return };
-                        panel.pending.set(false);
-                        panel.stale.set(true);
-                        if !ok {
-                            panel.error.set_visible(true);
-                            panel.controls.set_sensitive(true);
-                        }
-                    }
-                };
-                let audio = audio.lock().unwrap();
-                if let Some(module) = group {
-                    audio.remove_airplay_group(module, done);
-                } else {
-                    audio.create_airplay_group(&panel.selected.borrow(), done);
-                }
-            }
-        });
-        self.controls.append(&action);
-    }
-}
-
-struct StreamList {
-    container: Box,
-    placeholder: Label,
-    rows: BTreeMap<String, StreamRow>,
-    open_output: Rc<glib::WeakRef<ToggleButton>>,
-    outputs: Vec<(u32, String)>,
-}
-
-impl StreamList {
-    fn new(container: Box, window: &ApplicationWindow) -> Self {
-        let placeholder = Label::builder()
-            .label("No applications playing audio")
-            .css_classes(vec!["volume-label".to_string()])
-            .halign(gtk::Align::Start)
-            .build();
-        container.append(&placeholder);
-        let open_output = Rc::new(glib::WeakRef::<ToggleButton>::new());
-        window.connect_hide({
-            let open_output = open_output.clone();
-            move |_| {
-                if let Some(button) = open_output.upgrade() {
-                    button.set_active(false);
-                }
-            }
-        });
-        Self {
-            container,
-            placeholder,
-            rows: BTreeMap::new(),
-            open_output,
-            outputs: Vec::new(),
-        }
-    }
-
-    fn update(
-        &mut self,
-        streams: &[AudioStream],
-        sinks: &[AudioDevice],
-        audio: &Arc<Mutex<AudioManager>>,
-    ) {
-        let outputs: Vec<_> = sinks
-            .iter()
-            .map(|sink| (sink.index, sink.description.clone()))
-            .collect();
-        let outputs_changed = self.outputs != outputs;
-        if outputs_changed {
-            self.outputs = outputs;
-        }
-
-        // Group streams by app_name so each app gets one slider and output list.
-        let mut groups: BTreeMap<String, Vec<&AudioStream>> = BTreeMap::new();
-        for stream in streams {
-            let key = if stream.app_name == "Unknown" {
-                format!("Unknown\x1f{}", stream.index)
-            } else {
-                stream.app_name.clone()
-            };
-            groups.entry(key).or_default().push(stream);
-        }
-        self.rows.retain(|key, row| {
-            let keep = groups.contains_key(key);
-            if !keep {
-                self.container.remove(&row.widget);
-            } else if outputs_changed {
-                row.set_outputs(&self.outputs, audio);
-            }
-            keep
-        });
-        self.placeholder.set_visible(groups.is_empty());
-
-        for (key, streams) in groups {
-            let row = self.rows.entry(key).or_insert_with(|| {
-                let mut row = StreamRow::new(&streams[0].app_name, &self.open_output, audio);
-                row.set_outputs(&self.outputs, audio);
-                self.container.append(&row.widget);
-                row
-            });
-            row.update(&streams, &self.outputs);
-        }
-    }
-}
-
-struct StreamRow {
-    widget: Box,
-    scale: Scale,
-    volume_label: Label,
-    output_button: ToggleButton,
-    output_list: Box,
-    output_choices: Vec<OutputChoice>,
-    indices: Rc<RefCell<Vec<u32>>>,
-}
-
-struct OutputChoice {
-    index: u32,
-    button: Button,
-    check: Image,
-}
-
-impl StreamRow {
-    fn new(
-        app_name: &str,
-        open_output: &Rc<glib::WeakRef<ToggleButton>>,
-        audio: &Arc<Mutex<AudioManager>>,
-    ) -> Self {
-        let widget = Box::new(Orientation::Vertical, 0);
-        let controls = Box::new(Orientation::Horizontal, 4);
-        let icon = Label::builder()
-            .label(app_icon(app_name))
-            .css_classes(vec!["stream-icon".to_string()])
-            .build();
-        let slider_row = Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
-            .valign(gtk::Align::Center)
-            .build();
-        let scale = Scale::builder()
-            .orientation(Orientation::Horizontal)
-            .adjustment(&gtk::Adjustment::new(0.0, 0.0, 100.0, 1.0, 10.0, 0.0))
-            .hexpand(true)
-            .draw_value(false)
-            .build();
-        let volume_label = Label::builder()
-            .css_classes(vec!["stream-volume-label".to_string()])
-            .halign(gtk::Align::End)
-            .build();
-        let output_button = ToggleButton::builder()
-            .icon_name("pan-down-symbolic")
-            .css_classes(vec!["flat".to_string(), "stream-output-toggle".to_string()])
-            .valign(gtk::Align::Center)
-            .build();
-        output_button.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Playback output for {app_name}"
-        ))]);
-        let output_list = Box::builder()
-            .orientation(Orientation::Vertical)
-            .margin_start(24)
-            .margin_top(2)
-            .build();
-        let fade = Revealer::builder()
-            .transition_type(RevealerTransitionType::Crossfade)
-            .transition_duration(160)
-            .child(&output_list)
-            .build();
-        // Crossfade keeps its layout space even when hidden; collapse it with an outer revealer.
-        let revealer = Revealer::builder()
-            .transition_type(RevealerTransitionType::SlideDown)
-            .transition_duration(160)
-            .child(&fade)
-            .build();
-        output_button.connect_toggled({
-            let revealer = revealer.clone();
-            let open_output = open_output.clone();
-            move |button| {
-                let expanded = button.is_active();
-                if expanded {
-                    if let Some(previous) = open_output.upgrade() {
-                        previous.set_active(false);
-                    }
-                    open_output.set(Some(button));
-                } else if open_output.upgrade().as_ref() == Some(button) {
-                    open_output.set(None);
-                }
-                button.set_icon_name(if expanded {
-                    "pan-up-symbolic"
-                } else {
-                    "pan-down-symbolic"
-                });
-                revealer.set_reveal_child(expanded);
-                fade.set_reveal_child(expanded);
-            }
-        });
-
-        // Both controls use the latest stream IDs without rebuilding the row on refresh.
-        let indices = Rc::new(RefCell::new(Vec::new()));
-        scale.connect_change_value({
-            let indices = indices.clone();
-            let audio = audio.clone();
-            let volume_label = volume_label.clone();
-            move |_, _, value| {
-                let value = value as u32;
-                let audio = audio.lock().unwrap();
-                for &index in indices.borrow().iter() {
-                    audio.set_sink_input_volume(index, value);
-                }
-                volume_label.set_label(&format!("{value}%"));
-                glib::Propagation::Proceed
-            }
-        });
-
-        slider_row.append(&scale);
-        slider_row.append(&volume_label);
-        controls.append(&icon);
-        controls.append(&slider_row);
-        controls.append(&output_button);
-        widget.append(&controls);
-        widget.append(&revealer);
-        Self {
-            widget,
-            scale,
-            volume_label,
-            output_button,
-            output_list,
-            output_choices: Vec::new(),
-            indices,
-        }
-    }
-
-    fn set_outputs(&mut self, outputs: &[(u32, String)], audio: &Arc<Mutex<AudioManager>>) {
-        for choice in self.output_choices.drain(..) {
-            self.output_list.remove(&choice.button);
-        }
-        if outputs.is_empty() {
-            self.output_button.set_active(false);
-        }
-        self.output_button.set_sensitive(!outputs.is_empty());
-
-        for (index, description) in outputs {
-            let index = *index;
-            let check = Image::from_icon_name("object-select-symbolic");
-            check.set_opacity(0.0);
-            let label = Label::builder()
-                .label(description)
-                .hexpand(true)
-                .xalign(0.0)
-                // Long device names should not widen the popup when the list opens.
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .max_width_chars(18)
-                .build();
-            let content = Box::new(Orientation::Horizontal, 6);
-            content.append(&check);
-            content.append(&label);
-
-            let button = Button::builder()
-                .css_classes(vec![
-                    "flat".to_string(),
-                    "device-item".to_string(),
-                    "stream-output-choice".to_string(),
-                ])
-                .tooltip_text(description)
-                .child(&content)
-                .build();
-            button.update_property(&[gtk::accessible::Property::Label(description)]);
-            button.connect_clicked({
-                let output_button = self.output_button.downgrade();
-                let indices = self.indices.clone();
-                let audio = audio.clone();
-                move |_| {
-                    audio
-                        .lock()
-                        .unwrap()
-                        .move_sink_inputs(&indices.borrow(), index);
-                    if let Some(output_button) = output_button.upgrade() {
-                        output_button.grab_focus();
-                        output_button.set_active(false);
-                    }
+    for airplay in [false, true] {
+        let devices = view.outputs.iter().filter(|d| d.airplay == airplay);
+        let count = devices.clone().count();
+        if airplay && count > 0 {
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("AirPlay").strong());
+                if count > 1 {
+                    ui.label(RichText::new("Choose one or more").small().color(ink.muted));
                 }
             });
-            self.output_list.append(&button);
-            self.output_choices.push(OutputChoice {
-                index,
-                button,
-                check,
-            });
         }
-    }
-
-    fn update(&self, streams: &[&AudioStream], outputs: &[(u32, String)]) {
-        *self.indices.borrow_mut() = streams.iter().map(|stream| stream.index).collect();
-        let volume = streams
-            .iter()
-            .map(|stream| u64::from(stream.volume))
-            .sum::<u64>()
-            / streams.len() as u64;
-        self.scale.set_value(volume as f64);
-        self.volume_label.set_label(&format!("{volume}%"));
-
-        let first = streams[0];
-        let sink_index = streams
-            .iter()
-            .all(|stream| stream.sink_index == first.sink_index)
-            .then_some(first.sink_index);
-        // Refresh from the actual route, not from the last item clicked.
-        for choice in &self.output_choices {
-            let selected = Some(choice.index) == sink_index;
-            if selected != choice.button.has_css_class("default") {
-                if selected {
-                    choice.check.set_opacity(1.0);
-                    choice.button.add_css_class("default");
-                    choice
-                        .button
-                        .update_property(&[gtk::accessible::Property::Description(
-                            "Current output",
-                        )]);
-                } else {
-                    choice.check.set_opacity(0.0);
-                    choice.button.remove_css_class("default");
-                    choice
-                        .button
-                        .reset_property(gtk::AccessibleProperty::Description);
+        for d in devices {
+            if choice(ui, d, selected.contains(&d.name), ink) {
+                let selection = view.toggle(selected, d);
+                if selection != *selected {
+                    next = Some(selection);
                 }
             }
         }
-        let output = outputs
-            .iter()
-            .find_map(|(index, description)| {
-                (Some(*index) == sink_index).then_some(description.as_str())
-            })
-            .unwrap_or(if sink_index.is_none() {
-                "Multiple outputs"
-            } else {
-                "Unknown output"
-            });
-        self.output_button.set_tooltip_text(Some(&format!(
-            "Playback output for {}: {output}",
-            first.app_name
-        )));
     }
+    next
 }
 
-fn update_devices(
-    container: &Box,
-    devices: &[AudioDevice],
-    audio: Arc<Mutex<AudioManager>>,
-    is_sink: bool,
-) {
-    let existing_indices: std::collections::HashSet<u32> =
-        devices.iter().map(|d| d.index).collect();
-
-    // Remove widgets for devices that disappeared and any stale placeholder
-    let mut to_remove = Vec::new();
-    let mut child = container.first_child();
-    while let Some(widget) = child {
-        let wname = widget.widget_name();
-        if wname == "placeholder" {
-            if !devices.is_empty() {
-                to_remove.push(widget.clone());
-            }
-        } else if let Some(idx_str) = wname.strip_prefix("device-") {
-            if let Ok(idx) = idx_str.parse::<u32>() {
-                if !existing_indices.contains(&idx) {
-                    to_remove.push(widget.clone());
-                }
-            }
-        }
-        child = widget.next_sibling();
-    }
-    for widget in to_remove {
-        container.remove(&widget);
-    }
-
-    if devices.is_empty() {
-        // Only add placeholder if not already there
-        let has_placeholder = container
-            .first_child()
-            .map_or(false, |w| w.widget_name() == "placeholder");
-        if !has_placeholder {
-            let label = Label::builder()
-                .label(if is_sink {
-                    "No playback devices found"
-                } else {
-                    "No input devices found"
-                })
-                .css_classes(vec!["volume-label".to_string()])
-                .halign(gtk::Align::Start)
-                .build();
-            label.set_widget_name("placeholder");
-            container.append(&label);
-        }
-        return;
-    }
-
-    for device in devices.iter() {
-        let widget_name = format!("device-{}", device.index);
-
-        // Find existing widget for this device
-        let mut existing = None;
-        let mut child = container.first_child();
-        while let Some(widget) = child {
-            if widget.widget_name() == widget_name {
-                existing = Some(widget.clone());
-                break;
-            }
-            child = widget.next_sibling();
-        }
-
-        if let Some(widget) = existing {
-            // Only update the default CSS class if it changed
-            if let Some(item_box) = widget.downcast_ref::<Box>() {
-                if device.is_default {
-                    item_box.add_css_class("default");
-                } else {
-                    item_box.remove_css_class("default");
-                }
-            }
+fn choice(ui: &mut Ui, device: &Device, selected: bool, ink: Ink) -> bool {
+    let mark = egui::IdSalt::new("selection");
+    let button = Button::new(&device.label)
+        .min_size(vec2(ui.available_width(), 30.))
+        .truncate()
+        .selected(selected)
+        .corner_radius(7)
+        .right_text(egui::Atom::custom(mark, [16., 16.]))
+        .atom_ui(ui);
+    if let Some(rect) = button.rect(mark) {
+        let center = rect.center();
+        let painter = ui.painter();
+        if selected {
+            painter.circle_filled(center, 8., ink.accent);
+            let bend = center + vec2(-1., 3.);
+            let stroke = (1.8, ink.canvas);
+            painter.line_segment([center + vec2(-4., 0.), bend], stroke);
+            painter.line_segment([bend, center + vec2(4., -3.)], stroke);
+        } else if device.airplay {
+            painter.rect_stroke(
+                rect.shrink(1.),
+                4,
+                (1.4, ink.muted),
+                egui::StrokeKind::Inside,
+            );
         } else {
-            let mut css_classes = vec!["device-item".to_string()];
-            if device.is_default {
-                css_classes.push("default".to_string());
-            }
-
-            let item_box = Box::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(0)
-                .css_classes(css_classes)
-                .build();
-            item_box.set_widget_name(&widget_name);
-
-            let icon = Label::builder()
-                .label(if is_sink { "\u{f057f}" } else { "\u{f130}" })
-                .css_classes(vec!["device-icon".to_string()])
-                .build();
-
-            let text = Label::builder()
-                .label(&device.description)
-                .css_classes(vec!["device-label".to_string()])
-                .halign(gtk::Align::Start)
-                .build();
-
-            item_box.append(&icon);
-            item_box.append(&text);
-
-            let name = device.name.clone();
-            let audio_clone = audio.clone();
-            let container_clone = container.clone();
-            let item_box_clone = item_box.clone();
-            let gesture = gtk::GestureClick::new();
-            gesture.connect_pressed(move |_, _, _, _| {
-                // Optimistic update: reflect the change immediately without waiting for the timer
-                let mut child = container_clone.first_child();
-                while let Some(widget) = child {
-                    if let Some(b) = widget.downcast_ref::<Box>() {
-                        b.remove_css_class("default");
-                    }
-                    child = widget.next_sibling();
-                }
-                item_box_clone.add_css_class("default");
-
-                let audio = audio_clone.lock().unwrap();
-                if is_sink {
-                    audio.set_default_sink(&name);
-                } else {
-                    audio.set_default_source(&name);
-                }
-            });
-            item_box.add_controller(gesture);
-
-            container.append(&item_box);
+            painter.circle_stroke(center, 6.5, (1.4, ink.muted));
         }
+    }
+    button.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::Stream;
+    use egui::{Event, Pos2};
+    use std::sync::mpsc;
+
+    // Locate the actual painted label rather than hard-coding theme-dependent coordinates.
+    fn click(ctx: &egui::Context, popup: &mut Popup, label: &str) {
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(360., 640.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    popup.draw(ui);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let output = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    }
+
+    #[test]
+    fn rapid_room_clicks_are_scoped_to_the_open_picker_and_failed_changes_revert() {
+        let ctx = egui::Context::default();
+        let (commands, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let mut view = View {
+            default: "Local".into(),
+            ..View::default()
+        };
+        for label in ["Local", "Kitchen", "Office", "Bedroom"] {
+            view.outputs.push(Device {
+                name: label.into(),
+                label: label.into(),
+                airplay: label != "Local",
+            });
+        }
+        view.apps.insert(
+            "Music".into(),
+            vec![Stream {
+                index: 1,
+                output: "Kitchen".into(),
+                channels: 2,
+                volume: 60,
+            }],
+        );
+        let mut popup = Popup {
+            ink: Ink::install(&ctx),
+            view: Some(view.clone()),
+            commands,
+            updates,
+            pending: VecDeque::new(),
+            expanded: None,
+            error: None,
+        };
+        click(&ctx, &mut popup, "Kitchen");
+        click(&ctx, &mut popup, "Office");
+        let app = Target::App("Music".into());
+        let both = Selection::from(["Kitchen".into(), "Office".into()]);
+        assert!(matches!(rx.try_recv(), Ok(Command::Route(t,s)) if t == app && s == both));
+        assert_eq!(popup.selection(&view, &app), both);
+        assert_eq!(
+            popup.selection(&view, &Target::Default),
+            view.selected(&Target::Default)
+        );
+        tx.send(Update {
+            view: Some(view.clone()),
+            error: Some("Unavailable"),
+        })
+        .unwrap();
+        popup.receive();
+        assert_eq!(popup.selection(&view, &app), view.selected(&app));
+        assert_eq!(popup.error.as_ref().unwrap().message, "Unavailable");
+        click(&ctx, &mut popup, "Play Music only on Office");
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::Route(t,s)) if t == app && s == Selection::from(["Office".into()]))
+        );
+        click(&ctx, &mut popup, "Office"); // Close the inline picker.
+        assert_eq!(popup.expanded, None);
+        click(&ctx, &mut popup, "Kitchen");
+        click(&ctx, &mut popup, "Bedroom");
+        let pair = Selection::from(["Kitchen".into(), "Bedroom".into()]);
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::Route(Target::Default,s)) if s == Selection::from(["Kitchen".into()]))
+        );
+        assert!(matches!(rx.try_recv(), Ok(Command::Route(Target::Default,s)) if s == pair));
     }
 }

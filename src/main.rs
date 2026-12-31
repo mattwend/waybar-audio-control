@@ -1,14 +1,14 @@
 mod audio;
+mod host;
+mod routing;
 mod ui;
 
-use audio::AudioManager;
 use gtk::prelude::*;
 use gtk::{gio, Application};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 
 fn main() {
     // Use GTK's session-bus single-instance support instead of a shared PID file.
@@ -22,7 +22,7 @@ fn main() {
         let anchor = anchor.clone();
         move |app, command| {
             let args = command.arguments();
-            anchor.set(ui::ModuleAnchor::parse(&args[1..]));
+            anchor.set(host::ModuleAnchor::parse(&args[1..]));
             app.activate();
             0
         }
@@ -51,17 +51,7 @@ fn main() {
                 return;
             }
 
-            // First activation: build everything
-            let audio = match AudioManager::connect() {
-                Ok(manager) => Arc::new(Mutex::new(manager)),
-                Err(e) => {
-                    eprintln!("Failed to connect to PulseAudio: {:?}", e);
-                    app.quit();
-                    return;
-                }
-            };
-
-            let popup = ui::build_ui(app, audio.clone());
+            let popup = host::build_ui(app);
             let backdrop = gtk::ApplicationWindow::builder()
                 .application(app)
                 .decorated(false)
@@ -79,7 +69,6 @@ fn main() {
             backdrop.set_anchor(gtk4_layer_shell::Edge::Right, true);
             backdrop.add_css_class("backdrop-capture");
 
-            // Filho vazio garante que o GTK faz layout e commita o buffer
             let empty = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             backdrop.set_child(Some(&empty));
 
@@ -132,7 +121,7 @@ fn main() {
 fn show_popup(
     popup: &gtk::ApplicationWindow,
     backdrop: &gtk::ApplicationWindow,
-    anchor: Option<ui::ModuleAnchor>,
+    anchor: Option<host::ModuleAnchor>,
 ) {
     if let Some(anchor) = anchor {
         anchor.apply(popup, backdrop);

@@ -9,4 +9,5 @@ gtk4-layer-shell = "0.4"
 libpulse-binding = "2.28"
 glib = "0.20"
 gdk4 = "0.9"
-libc = "0.2"
+egui = { version = "0.37", features = ["default_fonts"] }
+egui_glow = "0.37"

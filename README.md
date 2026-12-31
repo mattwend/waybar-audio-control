@@ -1,39 +1,31 @@
 # waybar-audio-control
 
-A GTK4 Wayland audio control popup for [waybar](https://github.com/Alexays/Waybar), built with [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) and [libpulse](https://www.freedesktop.org/wiki/Software/PulseAudio/).
+An [egui](https://www.egui.rs/) audio popup for [Waybar](https://github.com/Alexays/Waybar). Change application volumes, choose playback devices and select a microphone without leaving the bar.
 
-Displays a popup in the top-right corner of the screen with per-application volume sliders, playback device selection, and input device selection. Dismisses when clicking outside the popup.
+## Playing on AirPlay speakers
+
+Under **Playback devices**, click a speaker to play there. Click another to add it. Click a checked speaker to remove it, or select a local output to leave AirPlay. The last speaker stays selected until you choose a different output.
+
+To change just one app, click the output beside its name. The same picker opens below its volume slider and stays open as you select rooms. Other apps can keep playing elsewhere. Changing the system default follows your audio server’s policy for existing streams.
+
+One speaker uses a direct connection. For multiple speakers, the popup creates or reuses a combined output in the background. It removes unused combinations when they are no longer the default or used by an app. If adding a speaker fails, the popup shows the actual selection and offers to play on the new speaker alone. Synchronization depends on the server and receivers; speakers may play slightly out of sync.
 
 ## Features
 
-- **Per-application volume control** — streams are grouped by application name so each app gets one slider regardless of how many PulseAudio sink inputs it opens
-- **Per-application output routing** — click the arrow next to an app’s slider to fade in its output choices inline. The app’s current output is marked when all its streams share one.
-- **Playback device selection** — lists all sinks, marks the current default, click to switch
-- **AirPlay groups** — send one app or the default output to multiple AirPlay speakers at once
-- **Input device selection** — lists all sources (monitors excluded), marks the current default, click to switch
-- **Persistent background process** — the process stays alive and `SIGUSR1` toggles the window, so subsequent clicks are instant
-- **Dynamic theming** — reads accent, background, and surface colors from `~/.config/omarchy/current/theme/`
-- **Positioned at top-right corner** via `gtk4-layer-shell`
-- **Dismisses on click outside** the popup
-- **Auto-refreshes** audio state every 2 seconds
+- One volume slider per application, including apps with multiple audio streams
+- Independent output selection for each app and the system default
+- Input device selection without loopback monitors
+- Instant reopening via a resident process and session-bus activation
+- Top-right Wayland popup; click outside or press Escape to dismiss
+- Omarchy theme colors and a shortcut to `pavucontrol`
+- Immediate selection feedback and a refresh every two seconds while open
 
 ## Requirements
 
 - Wayland compositor with [wlr-layer-shell](https://wayland.app/protocols/wlr-layer-shell-unstable-v1) support (Hyprland, Sway, etc.)
-- PulseAudio or PipeWire with PulseAudio compatibility layer
-- GTK4
-- gtk4-layer-shell
-- A [Nerd Font](https://www.nerdfonts.com/) for application icons and media control glyphs
-
-## Playing on multiple AirPlay speakers
-
-Your audio server must already expose the speakers as AirPlay (RAOP) sinks and support `module-combine-sink`. When at least two are available:
-
-1. Under **Playback Devices**, expand **Group AirPlay speakers**.
-2. Check two or more speakers and click **Create AirPlay Group**.
-3. After the next refresh, select **AirPlay Group** as the default output or choose it from an application's output list.
-
-Creating a group doesn't reroute audio by itself. To change the speakers, remove the group and create a new one. The group lasts until you remove it or the audio server restarts. Synchronization depends on the audio server and receivers; speakers may play slightly out of sync.
+- PulseAudio or PipeWire with its PulseAudio compatibility layer
+- For AirPlay, the server must already expose RAOP sinks. Playing on several speakers at once requires `module-combine-sink`.
+- GTK4, gtk4-layer-shell, EGL/OpenGL and libpulse development libraries for building
 
 ## Building
 
@@ -76,11 +68,11 @@ Once installed, use `"on-click": "audio-control"` in the [Waybar module](#waybar
 
 ### Custom styling
 
-Add GTK CSS overrides in `$XDG_CONFIG_HOME/waybar-audio-control/style.css` (default: `~/.config/waybar-audio-control/style.css`).
+The egui controls use `foreground` and `background` from `$XDG_CONFIG_HOME/omarchy/current/theme/waybar.css` and `accent` from `colors.toml` in that directory. The default configuration directory is `~/.config`. GTK CSS in `waybar-audio-control/style.css` applies only to the host window and backdrop, not to the egui controls.
 
 ## Waybar Integration
 
-The process persists in the background after first launch and uses a PID file at `/tmp/audio-control.pid` for IPC. Subsequent waybar clicks send `SIGUSR1` to the running process to toggle visibility instead of spawning a new instance.
+Run `audio-control` again to toggle the popup. GTK forwards subsequent invocations to the running instance over the session bus.
 
 Add a custom module to your waybar config (`~/.config/waybar/config`):
 
@@ -98,28 +90,15 @@ Add it to your bar's modules:
 "modules-right": ["custom/audio", "clock", ...]
 ```
 
-## Dependencies
-
-| Crate | Version | Purpose |
-|---|---|---|
-| `gtk4` | 0.9 | UI framework |
-| `gtk4-layer-shell` | 0.4 | Wayland layer shell integration |
-| `gdk4` | 0.9 | GDK bindings |
-| `glib` | 0.20 | GLib utilities |
-| `libpulse-binding` | 2.28 | PulseAudio interface |
-| `libc` | 0.2 | POSIX signal handling |
-
 ## Architecture
 
-```
-main.rs   — Entry point; PID file IPC; SIGUSR1 toggle; backdrop + popup window setup
-ui.rs     — GTK4 UI layout, layer shell config, CSS theming, all section renderers
-audio.rs  — PulseAudio interface (sink inputs, sinks, sources, volume control)
-```
+- `src/main.rs` — session-bus activation, toggling, backdrop and dismissal
+- `src/host.rs` — GTK4 layer-shell placement, input events and the egui_glow renderer
+- `src/ui.rs` — egui controls, theme, pending selections and inline feedback
+- `src/routing.rs` — selection rules and mapping physical speakers to shared destinations
+- `src/audio.rs` — libpulse worker, stream moves, volume, verification and cleanup
 
-**Dismissal mechanism:** A fullscreen transparent backdrop window sits at `Layer::Top`. The popup itself is at `Layer::Overlay` (above everything). Clicking outside the popup hits the backdrop, which hides both windows. `Alt+F4` / compositor close requests are intercepted and treated as hide instead of quit.
-
-**Grouping:** Multiple PulseAudio sink inputs from the same application (e.g. a browser with several audio tabs) are collapsed into a single volume slider. Moving the slider sets volume on all of that app's underlying sink inputs simultaneously.
+Run `cargo test` for routing and headless egui interaction tests. They do not need a compositor, audio server or speakers.
 
 ## License
 

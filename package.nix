@@ -4,6 +4,8 @@
   gtk4,
   gtk4-layer-shell,
   libpulseaudio,
+  libglvnd,
+  mesa,
   pavucontrol,
   pkg-config,
   wrapGAppsHook4,
@@ -19,8 +21,10 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
 
   nativeBuildInputs = [ pkg-config wrapGAppsHook4 ];
-  buildInputs = [ gtk4 gtk4-layer-shell libpulseaudio ];
+  buildInputs = [ gtk4 gtk4-layer-shell libpulseaudio libglvnd ];
   preFixup = ''
+    # Fall back to a compatible EGL vendor if the host driver requires a newer glibc.
+    gappsWrapperArgs+=(--set-default __EGL_VENDOR_LIBRARY_DIRS /run/opengl-driver/share/glvnd/egl_vendor.d:${mesa}/share/glvnd/egl_vendor.d)
     gappsWrapperArgs+=(--prefix PATH : ${lib.makeBinPath [ pavucontrol ]})
   '';
 
@@ -33,7 +37,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = {
-    description = "GTK4 audio control popup for Waybar";
+    description = "egui audio control popup for Waybar";
     homepage = "https://github.com/mattwend/waybar-audio-control";
     license = lib.licenses.mit;
     mainProgram = "audio-control";

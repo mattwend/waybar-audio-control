@@ -1,5 +1,5 @@
 {
-  description = "GTK4 audio control popup for Waybar";
+  description = "egui audio control popup for Waybar";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
   outputs = { nixpkgs, ... }: {
