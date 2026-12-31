@@ -5,7 +5,7 @@ use libpulse_binding::{
     volume::{ChannelVolumes, VolumeLinear},
 };
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 #[derive(Clone, Debug)]
 pub struct AudioStream {
@@ -64,6 +64,14 @@ fn is_group_module(name: &str, args: &str) -> bool {
         && args
             .split_ascii_whitespace()
             .any(|arg| arg.strip_prefix("sink_name=") == Some(GROUP_NAME))
+}
+
+fn log_failure(action: &str, context: &Weak<RefCell<Context>>) {
+    let reason = context
+        .upgrade()
+        .and_then(|context| context.borrow().errno().to_string())
+        .unwrap_or_else(|| "unknown error".to_owned());
+    eprintln!("Could not {action} AirPlay group: {reason}");
 }
 
 #[cfg(test)]
@@ -176,23 +184,35 @@ impl AudioManager {
 
     pub fn create_airplay_group(&self, names: &[String], mut done: impl FnMut(bool) + 'static) {
         let Some(args) = group_args(names) else {
+            eprintln!("Could not create AirPlay group: unsupported sink names {names:?}");
             done(false);
             return;
         };
+        let context = Rc::downgrade(&self.context);
         self.context
             .borrow()
             .introspect()
             .load_module(COMBINE_MODULE, &args, move |index| {
-                done(index != libpulse_binding::def::INVALID_INDEX);
+                let ok = index != libpulse_binding::def::INVALID_INDEX;
+                if !ok {
+                    log_failure("create", &context);
+                }
+                done(ok);
             });
         self.flush();
     }
 
-    pub fn remove_airplay_group(&self, module: u32, done: impl FnMut(bool) + 'static) {
+    pub fn remove_airplay_group(&self, module: u32, mut done: impl FnMut(bool) + 'static) {
+        let context = Rc::downgrade(&self.context);
         self.context
             .borrow()
             .introspect()
-            .unload_module(module, done);
+            .unload_module(module, move |ok| {
+                if !ok {
+                    log_failure("remove", &context);
+                }
+                done(ok);
+            });
         self.flush();
     }
 
